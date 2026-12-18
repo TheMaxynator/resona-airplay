@@ -1,6 +1,8 @@
 package com.savoo.scclient.data.remote
 
 import com.savoo.scclient.auth.TokenStore
+import com.savoo.scclient.auth.SessionRefresher
+import com.savoo.scclient.debug.DebugLog
 import io.ktor.client.HttpClient
 import io.ktor.client.call.HttpClientCall
 import io.ktor.client.call.save
@@ -19,6 +21,7 @@ class AuthInterceptor(
     private val clientIdProvider: ClientIdProvider,
     private val tokenStore: TokenStore,
     private val challenge: DataDomeChallenge,
+    private val sessionRefresher: SessionRefresher,
 ) {
 
     fun install(client: HttpClient) {
@@ -37,9 +40,11 @@ class AuthInterceptor(
     private suspend fun Sender.intercept(request: HttpRequestBuilder): HttpClientCall {
         if (!isSoundCloudHost(request.url.host)) return proceed(request)
 
-        val clientId = clientIdProvider.cachedOrFallback()
-        if (request.url.parameters["client_id"] == null) request.url.parameters.append("client_id", clientId)
-        applyCommonHeaders(request, clientId)
+        var clientId = clientIdProvider.cachedOrFallback().ifBlank { clientIdProvider.refresh() }
+        var token = tokenStore.accessToken
+        request.url.parameters.remove("client_id")
+        request.url.parameters.append("client_id", clientId)
+        applyCommonHeaders(request, clientId, token)
 
         var call = proceed(request).save()
         val isWrite = request.method.value != "GET"
@@ -65,19 +70,52 @@ class AuthInterceptor(
             return saved
         }
 
-        val code = call.response.status.value
-        if (code == 401 || code == 403) {
+        if (call.response.status.value == 401 || call.response.status.value == 403) {
             val freshClientId = clientIdProvider.refresh()
-            if (freshClientId == clientId) return call
-            request.url.parameters.remove("client_id")
-            request.url.parameters.append("client_id", freshClientId)
-            applyCommonHeaders(request, freshClientId)
+            if (freshClientId != clientId) {
+                clientId = freshClientId
+                request.url.parameters.remove("client_id")
+                request.url.parameters.append("client_id", clientId)
+                applyCommonHeaders(request, clientId, token)
+                call = proceed(request).save()
+            }
+        }
+        val rejectedToken = token
+        if (call.response.status.value == 401 && rejectedToken != null) {
+            val freshToken = sessionRefresher.refresh(
+                rejectedToken, clientId,
+                accountRejected = request.url.host == "api-v2.soundcloud.com" &&
+                    request.method.value == "GET" && request.url.build().encodedPath == "/me",
+            )
+            if (freshToken != null && freshToken != token) {
+                token = freshToken
+                applyCommonHeaders(request, clientId, token)
+                call = proceed(request).save()
+            }
+        }
+        val path = request.url.build().encodedPath
+        if (call.response.status.value == 401 && request.method.value == "GET" && isPublicRead(path) &&
+            (token != null || !tokenStore.webCookies.isNullOrBlank())
+        ) {
+            applyCommonHeaders(request, clientId, null, includeCookies = false)
             call = proceed(request)
+            DebugLog.log("SoundCloudAuth", "Public GET $path: anonymous retry returned ${call.response.status.value}")
         }
         return call
     }
 
-    private fun applyCommonHeaders(builder: HttpRequestBuilder, clientId: String) {
+    private fun isPublicRead(path: String): Boolean =
+        path.startsWith("/search/") || path.startsWith("/tracks/") ||
+            path.startsWith("/media/") || path == "/resolve" || path == "/charts" || PUBLIC_PROFILE_PATH.matches(path)
+
+    private fun applyCommonHeaders(
+        builder: HttpRequestBuilder,
+        clientId: String,
+        accessToken: String? = tokenStore.accessToken,
+        includeCookies: Boolean = true,
+    ) {
+        builder.headers.remove("Authorization")
+        builder.headers.remove("Cookie")
         val headers = mapOf(
             "User-Agent" to BROWSER_USER_AGENT,
             "Accept" to "application/json, text/javascript, */*; q=0.1",
@@ -86,8 +124,8 @@ class AuthInterceptor(
             "X-SoundCloud-Client" to clientId,
             "X-Client-UUID" to Uuid.random().toString(),
         ) + listOfNotNull(
-            tokenStore.accessToken?.let { "Authorization" to "OAuth $it" },
-            tokenStore.webCookies?.let { "Cookie" to it },
+            accessToken?.let { "Authorization" to "OAuth $it" },
+            tokenStore.webCookies?.takeIf { includeCookies }?.let { "Cookie" to it },
         )
         headers.forEach { (name, value) ->
             builder.headers.remove(name)
@@ -98,3 +136,8 @@ class AuthInterceptor(
 
 internal fun isSoundCloudHost(host: String): Boolean =
     host == "soundcloud.com" || host.endsWith(".soundcloud.com")
+
+private val PUBLIC_PROFILE_PATH = Regex(
+    "/(?:users/(?:soundcloud:users:)?[0-9]+(?:/(?:tracks|toptracks|albums|playlists_without_albums|relatedartists|followers|followings))?" +
+        "|playlists/(?:soundcloud:playlists:)?[0-9]+(?:/tracks)?|stream/users/[0-9]+/reposts)/?",
+)

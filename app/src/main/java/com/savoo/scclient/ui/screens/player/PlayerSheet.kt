@@ -59,6 +59,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -88,6 +89,7 @@ import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Tune
@@ -146,6 +148,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
@@ -237,6 +241,7 @@ fun PlayerSheet(
     val offlineSaveResult by viewModel.offlineSaveResult.collectAsState()
     var showFullPlayer by rememberSaveable { mutableStateOf(false) }
     val track = state.currentTrack
+    val aliceOutput = rememberAliceOutput(viewModel, trackId = track?.id?.takeIf { it > 0L })
     val haptics = rememberHaptics()
     val shareContext = LocalContext.current
     val onShare: () -> Unit = {
@@ -443,6 +448,7 @@ fun PlayerSheet(
             isSavingOffline = viewModel.isSavingOffline.collectAsState().value,
             isMixPlaying = viewModel.isMixPlaying.collectAsState().value,
             onShare = onShare,
+            aliceOutput = aliceOutput,
             pulse = rememberBeatPulse(
                 effects = viewModel.soundEffects,
                 enabled = viewModel.beatPulseEnabled.collectAsState().value,
@@ -503,6 +509,7 @@ private fun FullPlayerSheet(
     isSavingOffline: Boolean,
     isMixPlaying: Boolean,
     onShare: () -> Unit,
+    aliceOutput: AliceOutputAction?,
     pulse: () -> Float,
     glowColor: Color?,
     seekBarStyle: SeekBarStyle,
@@ -525,7 +532,7 @@ private fun FullPlayerSheet(
     currentUserId: Long?,
     onDeleteComment: (TrackComment) -> Unit,
     canComment: Boolean,
-    onSubmitComment: suspend (String, Long) -> TrackComment?,
+    onSubmitComment: suspend (String, Long) -> Result<TrackComment>,
     activeLyricsLine: Int,
     lyricsSync: LyricsSyncState,
     onLyricsSyncAction: (LyricsSyncAction) -> Unit,
@@ -569,6 +576,7 @@ private fun FullPlayerSheet(
                 isSavingOffline = isSavingOffline,
                 isMixPlaying = isMixPlaying,
                 onShare = onShare,
+                aliceOutput = aliceOutput,
                 pulse = pulse,
                 glowColor = glowColor,
                 seekBarStyle = seekBarStyle,
@@ -616,6 +624,7 @@ private fun FullPlayerSheet(
             isSavingOffline = isSavingOffline,
             isMixPlaying = isMixPlaying,
             onShare = onShare,
+            aliceOutput = aliceOutput,
             pulse = pulse,
             palette = pixelPalette,
             seekBarStyle = seekBarStyle,
@@ -954,6 +963,7 @@ private fun PixelPlayerContent(
     isSavingOffline: Boolean,
     isMixPlaying: Boolean,
     onShare: () -> Unit,
+    aliceOutput: AliceOutputAction?,
     pulse: () -> Float,
     palette: PixelPalette,
     seekBarStyle: SeekBarStyle,
@@ -974,7 +984,7 @@ private fun PixelPlayerContent(
     currentUserId: Long?,
     onDeleteComment: (TrackComment) -> Unit,
     canComment: Boolean,
-    onSubmitComment: suspend (String, Long) -> TrackComment?,
+    onSubmitComment: suspend (String, Long) -> Result<TrackComment>,
     activeLyricsLine: Int,
     lyricsSync: LyricsSyncState,
     onLyricsSyncAction: (LyricsSyncAction) -> Unit,
@@ -996,7 +1006,17 @@ private fun PixelPlayerContent(
 ) {
     val context = LocalContext.current
     val accent = palette.accent
+    val menuMaxHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 140).coerceAtLeast(160).dp
+    val activeControlInk = if (accent.luminance() > 0.179f) Color.Black else Color.White
     val haptics = rememberHaptics()
+    var telegramTrack by remember { mutableStateOf<Track?>(null) }
+    telegramTrack?.let { track ->
+        TelegramMusicSheet(controller, track, onDismiss = { telegramTrack = null })
+    }
+    var moreLikeTrack by remember { mutableStateOf<Track?>(null) }
+    moreLikeTrack?.let { seed ->
+        MoreLikeThisSheet(controller, seed, onDismiss = { moreLikeTrack = null })
+    }
     var showLyrics by rememberSaveable { mutableStateOf(false) }
     var showComments by remember { mutableStateOf(false) }
     var showLyricsSourceMenu by remember { mutableStateOf(false) }
@@ -1206,6 +1226,15 @@ private fun PixelPlayerContent(
                     tint = if (sleepTimerActive) accent else palette.onBackground,
                     background = palette.surface,
                 )
+                if (aliceOutput != null) {
+                    AliceOutputButton(
+                        action = aliceOutput,
+                        tint = palette.onBackground,
+                        accent = accent,
+                        background = palette.surface,
+                        modifier = Modifier.size(44.dp),
+                    )
+                }
             }
         }
 
@@ -1590,8 +1619,9 @@ private fun PixelPlayerContent(
                         icon = Icons.Filled.Shuffle,
                         contentDescription = stringResource(R.string.player_shuffle),
                         onClick = { onToggleShuffle() },
-                        tint = if (state.shuffleEnabled) accent else palette.onBackgroundMuted,
-                        background = Color.Transparent,
+                        tint = if (state.shuffleEnabled) activeControlInk else palette.onBackgroundMuted,
+                        background = if (state.shuffleEnabled) accent else Color.Transparent,
+                        modifier = Modifier.semantics { selected = state.shuffleEnabled },
                         size = 48.dp,
                         iconSize = 22.dp,
                     )
@@ -1599,8 +1629,9 @@ private fun PixelPlayerContent(
                         icon = if (state.repeatMode == Player.REPEAT_MODE_ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
                         contentDescription = stringResource(R.string.player_repeat),
                         onClick = { onCycleRepeat() },
-                        tint = if (state.repeatMode != Player.REPEAT_MODE_OFF) accent else palette.onBackgroundMuted,
-                        background = Color.Transparent,
+                        tint = if (state.repeatMode != Player.REPEAT_MODE_OFF) activeControlInk else palette.onBackgroundMuted,
+                        background = if (state.repeatMode != Player.REPEAT_MODE_OFF) accent else Color.Transparent,
+                        modifier = Modifier.semantics { selected = state.repeatMode != Player.REPEAT_MODE_OFF },
                         size = 48.dp,
                         iconSize = 22.dp,
                     )
@@ -1662,7 +1693,7 @@ private fun PixelPlayerContent(
                     .liquidGlass(RoundedCornerShape(28.dp), tint = palette.background, density = 0.72f, blurRadius = 24.dp),
             ) {
                 Column(
-                    modifier = Modifier.padding(6.dp),
+                    modifier = Modifier.heightIn(max = menuMaxHeight).verticalScroll(rememberScrollState()).padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     PixelMenuItem(
@@ -1687,13 +1718,22 @@ private fun PixelPlayerContent(
                         )
                     }
                     PixelMenuItem(
+                        icon = Icons.Filled.Person,
+                        label = stringResource(R.string.telegram_music_profile),
+                        palette = palette,
+                        onClick = {
+                            showOverflowMenu = false
+                            state.currentTrack?.let { telegramTrack = it }
+                        },
+                    )
+                    PixelMenuItem(
                         icon = Icons.Filled.AutoAwesome,
                         label = stringResource(R.string.player_more_like_this),
                         palette = palette,
                         onClick = {
                             showOverflowMenu = false
                             state.currentTrack?.let { track ->
-                                moreLikeThis(scope, context, controller, track) { infoMessage = it }
+                                moreLikeTrack = track
                             }
                         },
                     )
@@ -2387,25 +2427,6 @@ internal fun LyricsSharePill(
 private const val LYRICS_OFFSET_STEP_MS = 500L
 private const val LYRICS_DRIFT_STEP_MS_PER_MIN = 100L
 
-private fun moreLikeThis(
-    scope: kotlinx.coroutines.CoroutineScope,
-    context: android.content.Context,
-    controller: PlayerController,
-    track: Track,
-    onMessage: (String) -> Unit,
-) {
-    scope.launch {
-        val added = controller.queueMoreLikeThis(track)
-        onMessage(
-            if (added > 0) {
-                context.resources.getQuantityString(R.plurals.player_more_like_this_added, added, added)
-            } else {
-                context.getString(R.string.player_more_like_this_empty)
-            }
-        )
-    }
-}
-
 @Composable
 private fun LyricsSourceMenu(
     expanded: Boolean,
@@ -2432,6 +2453,7 @@ private fun LyricsSourceMenu(
 @Composable
 internal fun playingFromSource(queueTag: String?, artistName: String): String = when {
     queueTag == null -> artistName
+    queueTag.startsWith("radio:") || queueTag.startsWith("similar:") -> stringResource(R.string.player_more_like_this)
     queueTag == "home_mix" -> stringResource(R.string.player_source_mix)
     queueTag == "favorites" -> stringResource(R.string.player_source_favorites)
     queueTag == "offline" -> stringResource(R.string.player_source_offline)
@@ -2460,6 +2482,7 @@ private fun ClassicPlayerContent(
     isSavingOffline: Boolean,
     isMixPlaying: Boolean,
     onShare: () -> Unit,
+    aliceOutput: AliceOutputAction?,
     pulse: () -> Float,
     glowColor: Color?,
     seekBarStyle: SeekBarStyle,
@@ -2477,7 +2500,7 @@ private fun ClassicPlayerContent(
     currentUserId: Long?,
     onDeleteComment: (TrackComment) -> Unit,
     canComment: Boolean,
-    onSubmitComment: suspend (String, Long) -> TrackComment?,
+    onSubmitComment: suspend (String, Long) -> Result<TrackComment>,
     activeLyricsLine: Int,
     lyricsSync: LyricsSyncState,
     onLyricsSyncAction: (LyricsSyncAction) -> Unit,
@@ -2500,6 +2523,14 @@ private fun ClassicPlayerContent(
     val context = LocalContext.current
     val palette = rememberPlayerPalette()
     val haptics = rememberHaptics()
+    var telegramTrack by remember { mutableStateOf<Track?>(null) }
+    telegramTrack?.let { track ->
+        TelegramMusicSheet(controller, track, onDismiss = { telegramTrack = null })
+    }
+    var moreLikeTrack by remember { mutableStateOf<Track?>(null) }
+    moreLikeTrack?.let { seed ->
+        MoreLikeThisSheet(controller, seed, onDismiss = { moreLikeTrack = null })
+    }
     var showLyrics by rememberSaveable { mutableStateOf(false) }
     var showComments by remember { mutableStateOf(false) }
     var showLyricsSourceMenu by remember { mutableStateOf(false) }
@@ -2541,6 +2572,8 @@ private fun ClassicPlayerContent(
         animationSpec = tween(1400, easing = FastOutSlowInEasing),
         label = "playerAccent",
     )
+
+    val activeControlInk = if (accent.luminance() > 0.179f) Color.Black else Color.White
 
     val commentPositionMs = if (isDragging) dragPosition.toLong() else state.positionMs
     var pinnedComment by remember { mutableStateOf<TrackComment?>(null) }
@@ -2769,12 +2802,20 @@ private fun ClassicPlayerContent(
                                 )
                             }
                             ExpressiveMenuItem(
+                                icon = Icons.Filled.Person,
+                                label = stringResource(R.string.telegram_music_profile),
+                                onClick = {
+                                    showOverflowMenu = false
+                                    state.currentTrack?.let { telegramTrack = it }
+                                },
+                            )
+                            ExpressiveMenuItem(
                                 icon = Icons.Filled.AutoAwesome,
                                 label = stringResource(R.string.player_more_like_this),
                                 onClick = {
                                     showOverflowMenu = false
                                     state.currentTrack?.let { track ->
-                                moreLikeThis(scope, context, controller, track) { infoMessage = it }
+                                moreLikeTrack = track
                             }
                                 },
                             )
@@ -2811,6 +2852,9 @@ private fun ClassicPlayerContent(
                             )
                         }
                     }
+                }
+                if (aliceOutput != null) {
+                    AliceOutputButton(action = aliceOutput, tint = palette.on, accent = accent)
                 }
             }
         }
@@ -3119,7 +3163,9 @@ private fun ClassicPlayerContent(
                     icon = Icons.Filled.Shuffle,
                     contentDescription = stringResource(R.string.player_shuffle),
                     onClick = onToggleShuffle,
-                    tint = if (state.shuffleEnabled) accent else palette.onMuted,
+                    tint = if (state.shuffleEnabled) activeControlInk else palette.onMuted,
+                    background = if (state.shuffleEnabled) accent else null,
+                    modifier = Modifier.semantics { selected = state.shuffleEnabled },
                 )
                 PlayerCircleIconButton(
                     size = if (compact) 48.dp else 52.dp,
@@ -3140,7 +3186,9 @@ private fun ClassicPlayerContent(
                     icon = if (state.repeatMode == Player.REPEAT_MODE_ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
                     contentDescription = stringResource(R.string.player_repeat),
                     onClick = onCycleRepeat,
-                    tint = if (state.repeatMode != Player.REPEAT_MODE_OFF) accent else palette.onMuted,
+                    tint = if (state.repeatMode != Player.REPEAT_MODE_OFF) activeControlInk else palette.onMuted,
+                    background = if (state.repeatMode != Player.REPEAT_MODE_OFF) accent else null,
+                    modifier = Modifier.semantics { selected = state.repeatMode != Player.REPEAT_MODE_OFF },
                 )
             }
         },
@@ -3175,12 +3223,13 @@ private fun PlayerCircleIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 52.dp,
     iconSize: Dp = 24.dp,
+    background: Color? = null,
 ) {
     val palette = rememberPlayerPalette()
     IconButton(
         onClick = { onClick() },
         modifier = modifier.size(size),
-        colors = IconButtonDefaults.iconButtonColors(containerColor = palette.card, contentColor = tint),
+        colors = IconButtonDefaults.iconButtonColors(containerColor = background ?: palette.card, contentColor = tint),
     ) {
         Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(iconSize))
     }

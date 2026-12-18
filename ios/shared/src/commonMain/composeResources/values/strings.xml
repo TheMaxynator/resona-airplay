@@ -451,6 +451,19 @@
     <string name="settings_client_id">Update Client ID</string>
     <string name="settings_client_id_desc">Only needed if playback or search stops working (error 401)</string>
     <string name="settings_client_id_refreshed">Client ID updated</string>
+    <string name="settings_client_id_advanced">Advanced Client ID actions</string>
+    <string name="settings_client_id_advanced_desc">Update, delete or set a Client ID manually</string>
+    <string name="settings_client_id_current">Current Client ID</string>
+    <string name="settings_client_id_empty">Not set</string>
+    <string name="settings_client_id_copy">Copy Client ID</string>
+    <string name="settings_client_id_delete">Delete saved Client ID</string>
+    <string name="settings_client_id_delete_hint">A new Client ID will be retrieved automatically on the next request.</string>
+    <string name="settings_client_id_manual">Manual Client ID</string>
+    <string name="settings_client_id_format">32 Latin letters or digits</string>
+    <string name="settings_client_id_save">Save Client ID</string>
+    <string name="settings_client_id_saved">Client ID saved</string>
+    <string name="settings_client_id_cleared">Saved Client ID deleted</string>
+    <string name="settings_client_id_failed">Could not update Client ID. Check your connection and try again.</string>
     <string name="settings_keep_android_open_title">Keep Android Open</string>
     <string name="settings_keep_android_open_desc">Google plans to require every Android developer to submit personal identity details to Google, even for apps installed outside the Play Store. The Resona developer refuses to comply, so once the rule takes effect, Resona may no longer install on certified Android devices.</string>
     <string name="settings_keep_android_open_summary">Our stance on Google's developer verification</string>
@@ -768,7 +781,7 @@
     <string name="search_error_unknown_desc">Try the request again</string>
     <string name="search_error_hint_check_connection">Check Wi-Fi or mobile data.</string>
     <string name="search_error_hint_pull_to_retry">Pull the list down to retry.</string>
-    <string name="search_error_hint_client_id">Settings, then Update Client ID.</string>
+    <string name="search_error_hint_client_id">Settings, then Advanced Client ID actions → Update Client ID.</string>
     <string name="search_error_hint_wait">It usually clears up in a few minutes.</string>
     <string name="search_error_hint_change_query">Try shorter or different words.</string>
     <string name="search_error_hint_search_by_name">Search for the track by its name.</string>
@@ -1012,4 +1025,49 @@
     <string name="tv_remote_play">Play on TV</string>
     <string name="tv_remote_pause">Pause TV</string>
     <string name="tv_remote_retry">Retry stream</string>
+    <string name="profile_overview">Overview</string>
+    <string name="profile_reposts">Reposts</string>
+    <string name="profile_likes">Likes</string>
+    <string name="profile_followers">Followers</string>
+    <string name="profile_following">Following</string>
+    <string name="profile_empty">Nothing here yet</string>
+    <string name="profile_load_failed">Could not load this section</string>
+    <string name="profile_retry">Try again</string>
+    <string name="profile_follow">Follow on SoundCloud</string>
+    <string name="profile_following_action">Following · Unfollow</string>
+    <string name="profile_follow_failed">Could not change following. Try again.</string>
+    <string name="profile_open">SoundCloud profile</string>
+    <string name="offline_audio_export">Export audio files</string>
+    <string name="offline_audio_export_result">Exported: %1$d. Failed: %2$d.</string>
+    <string name="offline_audio_export_progress">Exporting %1$d of %2$d…</string>
+    <string name="offline_audio_export_all">Save all</string>
+    <string name="offline_audio_export_selected">Save selected (%1$d)</string>
+    <string name="session_expired_title">Session expired</string>
+    <string name="session_expired_message">Open Account and sign in to SoundCloud again.</string>
+    <string name="recap_listening_days">Listening days</string>
+    <string name="recap_longest_streak">Longest listening streak</string>
+    <string name="recap_busiest_day">Your biggest listening day</string>
+    <string name="recap_minutes_that_day">%1$s minutes of listening that day</string>
+    <plurals name="recap_days_with_music">
+        <item quantity="one">%1$s day with music</item>
+        <item quantity="other">%1$s days with music</item>
+    </plurals>
+    <plurals name="recap_days_in_a_row">
+        <item quantity="one">%1$s day in a row</item>
+        <item quantity="other">%1$s days in a row</item>
+    </plurals>
+    <string name="recap_recurring_track">The track you kept coming back to</string>
+    <string name="recap_comeback">Comeback of the year</string>
+    <string name="recap_comeback_dates">%1$s → %2$s</string>
+    <string name="recap_first_and_last">First and last tracks of the year</string>
+    <string name="recap_first_track">First</string>
+    <string name="recap_last_track">Last</string>
+    <plurals name="recap_recurring_months">
+        <item quantity="one">Played in %1$d month</item>
+        <item quantity="other">Played in %1$d different months</item>
+    </plurals>
+    <plurals name="recap_comeback_days">
+        <item quantity="one">You played it again %1$d day later</item>
+        <item quantity="other">You played it again %1$d days later</item>
+    </plurals>
 </resources>
