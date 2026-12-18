@@ -534,7 +534,9 @@ class PlayerController(
         while (true) {
             val index = queue.indexOfFirst { it.track.id == trackId }
             if (index < 0) break
-            removeQueueItem(index)
+            // A background preload can finish after handoff. Routing this through
+            // the TV would leave the local list unchanged and repeat forever.
+            removeLocalQueueItem(index)
         }
     }
 
@@ -569,7 +571,7 @@ class PlayerController(
                     else withContext(Dispatchers.IO) {
                         runCatching { trackRepository.getTrack(track.id) }
                             .onFailure {
-                                DebugLog.log(TAG, "getTrack(${track.id}) failed: $it")
+                                DebugLog.log(TAG, "getTrack(${track.id}) failed: ${it::class.simpleName}")
                                 if (it is HttpException && it.code() == 404) deleted = true
                             }
                             .getOrNull()
@@ -589,7 +591,7 @@ class PlayerController(
                 }
                 val streamResult = withContext(Dispatchers.IO) {
                     runCatching { trackRepository.resolvePlayableStream(fullTrack) }
-                        .onFailure { DebugLog.log(TAG, "resolveTrack attempt=${attempt + 1}/$effectiveAttempts id=${track.id} title=${track.title}: resolvePlayableStream threw ${it}") }
+                        .onFailure { DebugLog.log(TAG, "resolveTrack attempt=${attempt + 1}/$effectiveAttempts id=${track.id}: resolvePlayableStream threw ${it::class.simpleName}") }
                 }
                 streamResult.getOrNull()?.let { stream ->
                     return ResolvedTrack(fullTrack, stream.url, needsCaching = !stream.isHls, isHls = stream.isHls)
@@ -617,6 +619,10 @@ class PlayerController(
             return
         }
         val reason = withContext(Dispatchers.IO) { unavailableTrackDao.get(track.id) }?.reason ?: track.restrictionReason()
+        if (TVRemoteSession.state.value.active) {
+            _state.update { it.copy(loadingTrackId = null, isBuffering = false) }
+            return
+        }
         DebugLog.log(TAG, "skipDueToFailure: id=${track.id} title=${track.title} reason=$reason")
         _skippedTrackEvents.tryEmit(SkippedTrack(track, reason))
 
@@ -1152,6 +1158,10 @@ class PlayerController(
     // by hand for that case below; it's resynced straight from the controller once the removal has applied.
     fun removeQueueItem(index: Int) {
         if (TVRemoteSession.queueCommand("queue-remove", index)) return
+        removeLocalQueueItem(index)
+    }
+
+    private fun removeLocalQueueItem(index: Int) {
         if (index !in queue.indices) return
         val removed = queue.removeAt(index)
         if (originalOrder.isNotEmpty()) {
@@ -1353,8 +1363,8 @@ class PlayerController(
         val selected = queue.getOrNull(queueIndex) ?: error("Choose a track before sending the queue.")
         check(selected.track.id.toString() == expectedTrackId) { "The iPhone track changed. Send the queue again." }
         check(currentURL.startsWith("https://") || currentURL.startsWith("http://")) { "Choose an online track for the TV." }
-        val first = (queueIndex - 10).coerceAtLeast(0)
-        val entries = queue.drop(first).take(100)
+        val first = tvQueueStart(queueIndex, queue.size)
+        val entries = queue.subList(first, minOf(first + 100, queue.size)).toList()
         val originalIds = queue.map { it.id }
         val workers = Semaphore(6)
         val resolved = coroutineScope {
@@ -1372,7 +1382,7 @@ class PlayerController(
                     else {
                         val result = withTimeoutOrNull(8_000L) {
                             try {
-                                val track = if (entry.track.media != null &&
+                                val track = if (entry.track.media != null && !entry.track.trackAuthorization.isNullOrBlank() &&
                                     (!entry.track.publisherMetadata?.artist.isNullOrBlank() || !entry.track.metadataArtist.isNullOrBlank()) && entry.track.description != null) entry.track
                                     else withContext(Dispatchers.IO) { trackRepository.getTrack(entry.track.id) }
                                 if (track.restrictionReason() != null) null
@@ -1435,8 +1445,8 @@ class PlayerController(
         if (operation != "load" && remote.queueRevision < 0) { TVRemoteSession.notice("Update Resona TV to use the shared queue."); return true }
         if (source.isEmpty()) return true
         val selectedIndex = startIndex.coerceIn(0, source.lastIndex)
-        val first = if (operation == "load") (selectedIndex - 10).coerceAtLeast(0) else 0
-        val entries = source.drop(first).take(100)
+        val first = if (operation == "load") tvQueueStart(selectedIndex, source.size) else 0
+        val entries = source.subList(first, minOf(first + 100, source.size)).toList()
         if (operation == "queue-add" && remote.slots.size + entries.size > 100) { TVRemoteSession.notice("The TV queue can hold up to 100 tracks."); return true }
         TVRemoteSession.notice("Preparing tracks for LG…")
         tvResolveJob = scope.launch {
@@ -1457,7 +1467,7 @@ class PlayerController(
                         }
                     } }.awaitAll().filterNotNull()
                 } }
-                check(TVRemoteSession.state.value.active) { "The TV session ended." }
+                check(remote.canSendTo(TVRemoteSession.state.value)) { "The TV session or queue changed." }
                 val selected = if (operation == "load") resolved.indexOfFirst { it.first == selectedIndex - first } else 0
                 check(resolved.isNotEmpty() && selected >= 0) { "The selected tracks are unavailable for TV playback." }
                 val tracks = JSONArray()
@@ -1487,7 +1497,12 @@ class PlayerController(
                         if (operation == "queue-refresh") put("trackId", remote.slots.getOrNull(remote.index)?.key ?: "")
                     }
                 }.toString())
-            } catch (_: Exception) { TVRemoteSession.notice("Tracks could not be sent. The current TV playback has been kept.") }
+            } catch (cancelled: CancellationException) {
+                if (cancelled !is kotlinx.coroutines.TimeoutCancellationException) throw cancelled
+                if (TVRemoteSession.state.value.active) TVRemoteSession.notice("Preparing tracks timed out. Please try again.")
+            } catch (_: Exception) {
+                if (TVRemoteSession.state.value.active) TVRemoteSession.notice("Tracks could not be sent. The current TV playback has been kept.")
+            }
         }
         return true
     }

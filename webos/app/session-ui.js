@@ -72,7 +72,7 @@
         activeChapter = index;
         element.querySelectorAll('.chapter-list li').forEach(function (row, i) { row.classList.toggle('current', i === index); });
       }
-      var nextQueueKey = snapshot.queueRevision + '|' + snapshot.index;
+      var nextQueueKey = (snapshot.queueVersion || snapshot.queueRevision) + '|' + snapshot.index;
       if (nextQueueKey !== queueKey) {
         queueKey = nextQueueKey;
         restoreFocus(element.querySelector('.session-queue'), function (list) {

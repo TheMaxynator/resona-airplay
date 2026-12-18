@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { parseChapters, listeningHistory } = require('./session');
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const LAYOUTS = ['cinema', 'gallery', 'ambient', 'night', 'studio'];
 const DEFAULTS = { layout: 'gallery', dim: 0.48, progress: true, waveform: false, upNext: true };
 const PRESETS = { gallery: { layout: 'gallery', dim: .35, waveform: false, mode: 'always' },
@@ -66,11 +66,14 @@ function makeReceiver(options) {
   options = options || {};
   const clock = options.now || Date.now;
   const displayToken = crypto.randomBytes(32).toString('hex');
+  // A restarted receiver can reuse the same numeric generation/revision.
+  const instance = crypto.randomBytes(8).toString('hex');
   let code, codeExpires, sessions = new Map(), failures = new Map();
   let revision = 0, generation = 0, queueRevision = 0, queue = [], index = -1, position = 0;
   let desiredPlaying = false, state = 'idle', duration = 0, error = '';
   let artworkRevision = 0;
   let preferences = Object.assign({}, DEFAULTS, { progressModes: progressModes() }), commands = [], sequence = 0;
+  let latestSeek = null, latestTransport = null, transportSequence = 0, appliedSequence = 0;
   function appearance() { return Object.assign({}, preferences, { progressModes: Object.assign({}, preferences.progressModes) }); }
   const startedAt = clock();
   let lastDisplay = 0;
@@ -129,15 +132,16 @@ function makeReceiver(options) {
   newCode();
   function online() { return lastDisplay > 0 && clock() - lastDisplay < 15000; }
   function current() { return queue[index] || null; }
-  function snapshot(includeURLs) {
+  function snapshot(includeURLs, knownQueue) {
     checkSleep();
     const item = current();
-    return { protocol: 1, version: VERSION, revision, generation, sequence, queueRevision, receiverOnline: online(),
+    const queueVersion = instance + ':' + queueRevision + ':' + artworkRevision;
+    return { protocol: 1, version: VERSION, revision, generation, sequence, appliedSequence, queueRevision, queueVersion, receiverOnline: online(),
       capabilities: { queueEditing: true, persistentPairing: true, sessionTools: true },
       session: { resumePosition, bookmarks: item && history.get(item) ? history.get(item).bookmarks : [], sleepTimer },
-      trackVersion: generation + ':' + artworkRevision,
+      trackVersion: instance + ':' + generation + ':' + artworkRevision,
       track: item ? (includeURLs ? item : { id: item.id, sourceId: item.sourceId, title: item.title, artist: item.artist, artworkRemoteUrl: publicArtwork(item), artworkUrl: item.artworkUrl, waveformAvailable: !!item.waveformUrl, chapters: item.chapters, duration: item.duration }) : null,
-      queue: queue.map((t, i) => includeURLs ? { id: t.id, title: t.title, artist: t.artist, current: i === index } :
+      queue: knownQueue === queueVersion ? undefined : queue.map((t, i) => includeURLs ? { id: t.id, title: t.title, artist: t.artist, current: i === index } :
         { id: t.id, sourceId: t.sourceId, title: t.title, artist: t.artist, artworkUrl: publicArtwork(t), waveformUrl: t.waveformUrl, duration: t.duration, current: i === index }),
       index, state, position, duration: duration || (item && item.duration) || 0, desiredPlaying,
       error, preferences: appearance(), pairedDevices: sessions.size };
@@ -145,14 +149,21 @@ function makeReceiver(options) {
   function changed() { revision++; }
   function enqueue(type, extra) {
     sequence++;
-    commands.push(Object.assign({ sequence, generation, type }, extra));
+    const entry = Object.assign({ sequence, generation, type }, extra);
+    if (type === 'load' || type === 'stop') {
+      commands = []; latestSeek = latestTransport = null; transportSequence = sequence;
+    }
+    if (type === 'seek') { latestSeek = entry; transportSequence = sequence; }
+    if (type === 'pause' || type === 'play') { latestTransport = entry; transportSequence = sequence; }
+    commands.push(entry);
     if (commands.length > 40) commands.shift();
     changed();
   }
   function loadAt(next, start, play) {
     if (current() && position >= 5) history.remember(current(), position, duration, true);
     if (sleepTimer && sleepTimer.mode === 'end-track' && queue[next].id !== sleepTimer.trackId) clearSleep();
-    index = next; generation++; queueRevision++; position = start || 0; duration = current().duration;
+    index = next; generation++; queueRevision++; duration = current().duration;
+    position = duration ? Math.min(start || 0, duration) : start || 0;
     sleepStoppedGeneration = -1;
     const saved = history.get(current());
     resumePosition = saved && saved.position >= 5 && (!duration || saved.position < duration - 5) ? saved.position : 0;
@@ -162,6 +173,15 @@ function makeReceiver(options) {
   function command(value) {
     checkSleep();
     if (!value || typeof value !== 'object') fail('Ongeldige opdracht.');
+    // Older senders can still issue unguarded transport commands. New senders
+    // identify the exact playback they saw before a seek, pause or handoff.
+    if (['play', 'pause', 'seek', 'stop', 'retry', 'next', 'previous'].includes(value.type) ||
+        (value.type === 'sleep' && value.mode === 'end-track')) {
+      if ((value.generation !== undefined && value.generation !== generation) ||
+          (value.trackId !== undefined && (!current() || value.trackId !== current().id))) {
+        fail('Het nummer is inmiddels gewijzigd. Probeer opnieuw.', 409);
+      }
+    }
     if (value.type === 'load') {
       if (value.queueRevision !== undefined && value.queueRevision !== queueRevision) fail('De wachtrij is gewijzigd. Kies het nummer opnieuw.', 409);
       if (!Array.isArray(value.tracks) || !value.tracks.length || value.tracks.length > 100) fail('Kies 1 tot 100 nummers.');
@@ -265,14 +285,16 @@ function makeReceiver(options) {
         }
       } else
       if (value.type === 'play' || value.type === 'pause') {
-        if (value.type === 'play') sleepStoppedGeneration = -1;
+        if (value.type === 'play') {
+          sleepStoppedGeneration = -1;
+          if (state === 'ended') state = 'loading';
+        }
         desiredPlaying = value.type === 'play'; enqueue(value.type);
       } else if (value.type === 'retry') {
         loadAt(index, position, true);
       } else if (value.type === 'seek') {
         if (!finite(value.position, 0, 604800)) fail('Ongeldige afspeelpositie.');
-        position = duration > 0 ? Math.min(duration, value.position) : value.position;
-        enqueue('seek', { position });
+        seekTo(value.position);
       } else if (value.type === 'next' || value.type === 'previous') {
         const next = index + (value.type === 'next' ? 1 : -1);
         if (next >= 0 && next < queue.length) loadAt(next, 0, true);
@@ -281,7 +303,7 @@ function makeReceiver(options) {
       } else if (value.type === 'stop') {
         if (position >= 5) history.remember(current(), position, duration, true);
         clearSleep(); resumePosition = 0;
-        desiredPlaying = false; state = 'idle'; queue = []; index = -1; position = 0; duration = 0;
+        desiredPlaying = false; state = 'idle'; error = ''; queue = []; index = -1; position = 0; duration = 0;
         generation++; queueRevision++; enqueue('stop');
       } else fail('Onbekende opdracht.');
     }
@@ -348,13 +370,18 @@ function makeReceiver(options) {
         if (!displayAuth(request)) fail('Geen toegang tot het tv-scherm.', 403);
         lastDisplay = clock(); if (clock() > codeExpires) newCode();
         const after = Number(parsed.searchParams.get('after') || 0);
-        const state = snapshot(true);
+        const state = snapshot(true, parsed.searchParams.get('knownQueue'));
         // Old clients still receive a full snapshot. The TV can avoid repeatedly
         // serializing/transferring the same inline cover and stream URL.
         if (state.track && parsed.searchParams.get('known') === state.trackVersion) {
           state.track = { id: state.track.id, title: state.track.title, artist: state.track.artist, duration: state.track.duration };
         }
-        return respond(response, 200, Object.assign(state, { code, codeExpires, urls: addresses().map(ip => 'http://' + ip + ':' + server.address().port), commands: commands.filter(c => c.sequence > after) }));
+        // The display already gets the authoritative track, cover and settings.
+        // Coalesce scrubbing and toggles even if >40 events arrived between polls.
+        const pending = parsed.searchParams.get('compact') === '1' ?
+          [latestSeek, latestTransport].filter(c => c && c.sequence > after).sort((a, b) => a.sequence - b.sequence) :
+          commands.filter(c => c.sequence > after);
+        return respond(response, 200, Object.assign(state, { code, codeExpires, urls: addresses().map(ip => 'http://' + ip + ':' + server.address().port), commands: pending }));
       }
       if (request.method === 'POST') {
         originCheck(request);
@@ -376,7 +403,12 @@ function makeReceiver(options) {
           if (!displayAuth(request)) fail('Geen toegang.', 403);
           const data = await body(request); lastDisplay = clock(); checkSleep();
           if (data.generation !== generation || !current() || data.trackId !== current().id) return respond(response, 200, { ignored: true });
+          if (data.sequence !== undefined && (!Number.isSafeInteger(data.sequence) ||
+              data.sequence < transportSequence || data.sequence > sequence)) return respond(response, 200, { ignored: true });
           if (['ready', 'playing', 'paused', 'buffering', 'error', 'ended'].indexOf(data.state) < 0) fail('Ongeldige afspeelstatus.');
+          if (data.sequence !== undefined) appliedSequence = data.sequence;
+          if (data.state === 'ended' && state === 'ended') return respond(response, 200, { ignored: true });
+          const wasPlaying = desiredPlaying;
           state = data.state;
           position = finite(data.position, 0, 604800) ? data.position : 0;
           duration = finite(data.duration, 0, 604800) ? data.duration : current().duration;
@@ -387,7 +419,7 @@ function makeReceiver(options) {
           if (data.state === 'ended' && ((sleepTimer && sleepTimer.mode === 'end-track') || sleepStoppedGeneration === generation)) {
             clearSleep(); sleepStoppedGeneration = generation; enqueue('pause');
           }
-          else if (data.state === 'ended' && index + 1 < queue.length) { position = 0; loadAt(index + 1, 0, true); }
+          else if (data.state === 'ended' && wasPlaying && index + 1 < queue.length) { position = 0; loadAt(index + 1, 0, true); }
           else changed();
           return respond(response, 200, { accepted: true });
         }
@@ -397,13 +429,16 @@ function makeReceiver(options) {
         }
         if (route === '/api/command') {
           if (!displayAuth(request) && !remoteAuth(request)) fail('Koppel je iPhone eerst met de tv.', 401);
+          const data = await body(request);
+          // A controller can be revoked while a large queue is uploading.
+          if (!displayAuth(request) && !remoteAuth(request)) fail('Koppel je iPhone eerst met de tv.', 401);
           if (!online()) fail('De tv-app is niet verbonden.', 409);
-          return respond(response, 200, command(await body(request)));
+          return respond(response, 200, command(data));
         }
       }
       if (request.method === 'GET' && route === '/api/state') {
         if (!remoteAuth(request) && !displayAuth(request)) fail('Koppel je iPhone eerst met de tv.', 401);
-        const value = snapshot(false);
+        const value = snapshot(false, parsed.searchParams.get('knownQueue'));
         if (parsed.searchParams.get('compact') === '1' && value.track) value.track.artworkUrl = value.track.artworkRemoteUrl;
         return respond(response, 200, value);
       }

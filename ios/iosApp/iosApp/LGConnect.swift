@@ -110,6 +110,7 @@ struct LGPlaybackSnapshot: Codable {
     struct Preferences: Codable { let layout: String; let dim: Double; let progress: Bool }
     struct Capabilities: Codable { let queueEditing: Bool?; let persistentPairing: Bool?; let sessionTools: Bool? }
     let generation: Int
+    let appliedSequence: Int?
     let receiverOnline: Bool
     let state: String
     let track: Track?
@@ -118,10 +119,27 @@ struct LGPlaybackSnapshot: Codable {
     let error: String
     let preferences: Preferences
     let index: Int?
-    let queue: [Track]?
+    var queue: [Track]?
+    let queueVersion: String?
     let queueRevision: Int?
     let capabilities: Capabilities?
     let session: SessionTools?
+
+    // Only the matching receiver instance may supply a queue delta. The version
+    // includes its boot identity so revision 1 after a restart is never reused.
+    mutating func restoreQueue(from previous: LGPlaybackSnapshot?) throws {
+        guard queue == nil, let version = queueVersion else { return }
+        guard version == previous?.queueVersion, let cached = previous?.queue else {
+            throw LGConnectError.message("The TV queue changed. Reconnect and try again.")
+        }
+        queue = cached
+    }
+
+    func transport(_ type: String) -> [String: Any] {
+        var body: [String: Any] = ["type": type, "generation": generation]
+        if let track { body["trackId"] = track.id }
+        return body
+    }
 }
 
 enum LGConnectError: LocalizedError {
@@ -141,7 +159,8 @@ final class LGConnectClient: ObservableObject {
     @Published private(set) var controlsTV = false { didSet {
         UserDefaults.standard.set(controlsTV, forKey: "tv.lgControlsTV"); publishRemoteState()
     } }
-    @Published private(set) var reachable = false { didSet { publishRemoteState() } }
+    @Published private(set) var reachable = false { didSet { if oldValue != reachable { publishRemoteState() } } }
+    private var publishedQueueVersion: String?
     private var commandObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
     private var nextRefresh = Date.distantPast
@@ -173,13 +192,28 @@ final class LGConnectClient: ObservableObject {
 
     private func publishRemoteState() {
         var value: [String: Any] = ["active": controlsTV, "online": reachable && paired && snapshot?.receiverOnline == true, "message": message]
-        if let snapshot, let data = try? JSONEncoder().encode(snapshot),
-           let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            value.merge(state) { old, _ in old }
-            // Codable omits nil. Explicitly clear the shared player on stop.
-            if snapshot.track == nil { value["track"] = NSNull() }
+        // The Compose player needs no chapters, bookmarks, artwork bytes or
+        // stream links. Keep those out of the once-per-second notification.
+        func item(_ track: LGPlaybackSnapshot.Track) -> [String: Any] {
+            ["id": track.id, "sourceId": track.sourceId ?? "", "title": track.title,
+             "artist": track.artist, "duration": track.duration ?? 0,
+             "artworkUrl": track.artworkRemoteUrl?.isEmpty == false ? (track.artworkRemoteUrl ?? "") : (track.artworkUrl ?? ""),
+             "waveformUrl": track.waveformUrl ?? ""]
+        }
+        if controlsTV, let snapshot {
+            value["track"] = NSNull()
+            if let track = snapshot.track { value["track"] = item(track) }
+            value["state"] = snapshot.state; value["index"] = snapshot.index ?? -1
+            value["position"] = snapshot.position; value["duration"] = snapshot.duration
+            value["generation"] = snapshot.generation
+            value["queueRevision"] = snapshot.queueRevision ?? -1
+            value["queueVersion"] = snapshot.queueVersion
+            if snapshot.queueVersion == nil || snapshot.queueVersion != publishedQueueVersion {
+                value["queue"] = snapshot.queue?.map(item)
+            }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: value), let json = String(data: data, encoding: .utf8) else { return }
+        publishedQueueVersion = controlsTV ? snapshot?.queueVersion : nil
         NotificationCenter.default.post(name: Notification.Name("ResonaTVRemoteState"), object: nil, userInfo: ["json": json])
     }
 
@@ -191,18 +225,28 @@ final class LGConnectClient: ObservableObject {
     }
 
     func returnToPhone() async {
-        guard let track = snapshot?.track, let source = track.sourceId, Int64(source) != nil else {
+        guard !busy, controlsTV else { return }
+        guard let original = snapshot, let track = original.track, let source = track.sourceId, (Int64(source) ?? 0) > 0 else {
             message = "Open the original online track on your iPhone to play it locally."; return
         }
+        busy = true; defer { busy = false }
         do {
-            let _: CommandReply = try await request("/api/command", body: ["type": "pause"])
-            NotificationCenter.default.post(name: Notification.Name("ResonaTVReturnLocal"), object: nil,
-                userInfo: ["sourceId": source, "title": track.title, "artist": track.artist,
-                           "artworkUrl": track.artworkRemoteUrl ?? track.artworkUrl ?? "", "position": snapshot?.position ?? 0])
+            let reply: CommandReply = try await request("/api/command", body: original.transport("pause"))
+            guard reply.accepted, reply.generation == original.generation else {
+                throw LGConnectError.message("The TV track changed. Try again.")
+            }
+            // A successful POST acknowledges the command, not the decoder.
+            // Wait for the TV to finish pausing and send its actual time.
+            let paused = try await waitFor(reply, state: .paused, trackID: track.id)
+            guard paused.track?.sourceId == source else { throw LGConnectError.message("The TV track changed. Try again.") }
             controlsTV = false; isCasting = false; rateObservation = nil
             artworkObservation?.cancel(); artworkTask?.cancel()
+            NotificationCenter.default.post(name: Notification.Name("ResonaTVReturnLocal"), object: nil,
+                userInfo: ["sourceId": source, "title": track.title, "artist": track.artist,
+                           "artworkUrl": track.artworkRemoteUrl ?? track.artworkUrl ?? "", "position": paused.position])
             message = "Playback returned to your iPhone."
-        } catch { message = "The TV could not be paused. Reconnect before returning playback to your iPhone." }
+        } catch let error as LGConnectError { message = error.localizedDescription }
+        catch { message = "The TV could not be paused. Reconnect before returning playback to your iPhone." }
     }
 
     private func receiveRemoteCommand(_ json: String) async {
@@ -248,7 +292,7 @@ final class LGConnectClient: ObservableObject {
     }
 
     func start() {
-        guard timer == nil else { publishRemoteState(); return }
+        guard timer == nil else { publishedQueueVersion = nil; publishRemoteState(); return }
         commandObserver = NotificationCenter.default.addObserver(forName: Notification.Name("ResonaTVRemoteCommand"), object: nil, queue: .main) { [weak self] note in
             guard let json = note.userInfo?["json"] as? String else { return }
             Task { @MainActor in await self?.receiveRemoteCommand(json) }
@@ -256,11 +300,11 @@ final class LGConnectClient: ObservableObject {
         foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.refresh(force: true) }
         }
-        controlsTV = UserDefaults.standard.bool(forKey: "tv.lgControlsTV")
         if let url = try? Self.receiverURL(address) {
             baseURL = url; token = storedToken(url)
             paired = !token.isEmpty
         }
+        controlsTV = paired && UserDefaults.standard.bool(forKey: "tv.lgControlsTV")
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard UIApplication.shared.applicationState == .active else { return }
@@ -278,8 +322,9 @@ final class LGConnectClient: ObservableObject {
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if authenticated { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes) }
         let (data, response) = try await session.data(for: request)
+        guard self.baseURL == expectedURL, token == expectedToken else { throw CancellationError() }
         guard let response = response as? HTTPURLResponse else { throw LGConnectError.message("The TV did not return a valid response.") }
         guard (200...299).contains(response.statusCode) else {
             if authenticated && response.statusCode == 401 && self.baseURL == expectedURL && token == expectedToken { paired = false; token = ""; reachable = false; removeToken(baseURL) }
@@ -289,22 +334,35 @@ final class LGConnectClient: ObservableObject {
         return try JSONDecoder().decode(T.self, from: data)
     }
     private struct PairReply: Decodable { let token: String; let `protocol`: Int }
-    private struct CommandReply: Decodable { let accepted: Bool; let generation: Int }
+    private struct CommandReply: Decodable { let accepted: Bool; let generation: Int; let sequence: Int? }
     private struct AcceptedReply: Decodable { let accepted: Bool }
 
+    private func readState() async throws -> LGPlaybackSnapshot {
+        let previous = snapshot
+        var route = "/api/state?compact=1"
+        if let version = previous?.queueVersion, previous?.queue != nil,
+           version.range(of: #"^[a-f0-9]{16}:[0-9]+:[0-9]+$"#, options: .regularExpression) != nil {
+            route += "&knownQueue=" + version
+        }
+        var state: LGPlaybackSnapshot = try await request(route)
+        try state.restoreQueue(from: previous)
+        return state
+    }
+
     func pair() async {
-        guard !busy else { return }; busy = true; defer { busy = false }
+        guard !busy, !paired else { return }; busy = true; defer { busy = false }
         do {
             baseURL = try Self.receiverURL(address)
             let pin = code.replacingOccurrences(of: " ", with: "")
             guard pin.count == 6, pin.allSatisfy({ "0123456789".contains($0) }) else { throw LGConnectError.message("Enter the six-digit code shown on your TV.") }
             let reply: PairReply = try await request("/api/pair", body: ["code": pin, "name": "Resona iPhone"], authenticated: false)
             guard reply.`protocol` == 1, reply.token.count == 64 else { throw LGConnectError.message("The TV receiver uses an unsupported protocol.") }
+            snapshot = nil; refreshFailures = 0; nextRefresh = .distantPast
             token = reply.token; paired = true; code = ""
             UserDefaults.standard.set(address, forKey: "tv.lgAddress")
             if let baseURL { storeToken(token, baseURL) }
             message = "Connected to your LG TV."
-            let remote: LGPlaybackSnapshot = try await request("/api/state?compact=1"); reachable = true; snapshot = remote
+            let remote = try await readState(); snapshot = remote; reachable = true
         } catch { message = error.localizedDescription }
     }
 
@@ -313,19 +371,21 @@ final class LGConnectClient: ObservableObject {
         refreshing = true; defer { refreshing = false }
         let expectedToken = token
         do {
-            let remote: LGPlaybackSnapshot = try await request("/api/state?compact=1")
-            guard expectedToken == token else { return }
+            let remote = try await readState()
+            guard expectedToken == token, !busy else { return }
             refreshFailures = 0; nextRefresh = .distantPast
-            reachable = true; snapshot = remote
+            snapshot = remote; reachable = true
             if isCasting, let player = castPlayer, player.rate > 0 {
+                if remote.track != nil {
+                    let _: CommandReply = try await request("/api/command", body: remote.transport("pause"))
+                }
                 isCasting = false; controlsTV = false
-                let _: CommandReply = try await request("/api/command", body: ["type": "pause"])
                 message = "Playback returned to your iPhone."
             } else if !remote.receiverOnline { message = "Open Resona TV on the television." }
             else if !remote.error.isEmpty { message = remote.error }
             else if message.hasPrefix("Reconnecting") { message = "Reconnected to LG TV." }
         } catch {
-            guard expectedToken == token || !paired else { return }
+            guard !busy, expectedToken == token || !paired else { return }
             reachable = false; refreshFailures += 1
             nextRefresh = Date().addingTimeInterval(min(15, pow(2, Double(min(refreshFailures, 4)))))
             message = paired ? "Reconnecting to LG TV. Playback continues there; open Resona TV if needed." : "Pair this iPhone again using the code on your LG."
@@ -336,6 +396,10 @@ final class LGConnectClient: ObservableObject {
         guard paired, !busy else { return }
         do {
             var body = values; body["type"] = type
+            if let remote = snapshot, ["pause", "play", "next", "previous", "seek", "retry"].contains(type) ||
+                (type == "sleep" && values["mode"] as? String == "end-track") {
+                body.merge(remote.transport(type)) { captured, _ in captured }
+            }
             if let position { body["position"] = max(0, position.isFinite ? position : 0) }
             if let layout { body["preferences"] = ["layout": layout] }
             let _: CommandReply = try await request("/api/command", body: body)
@@ -349,15 +413,27 @@ final class LGConnectClient: ObservableObject {
         await command(type, values: body)
     }
 
-    private func waitFor(_ generation: Int, playing: Bool) async throws {
-        for _ in 0..<35 {
-            let remote: LGPlaybackSnapshot = try await request("/api/state?compact=1")
+    private enum TargetState { case prepared, playing, paused }
+    @discardableResult
+    private func waitFor(_ command: CommandReply, state: TargetState, trackID: String) async throws -> LGPlaybackSnapshot {
+        let deadline = Date().addingTimeInterval(state == .paused ? 6 : 14)
+        repeat {
+            let remote = try await readState()
             snapshot = remote
-            guard remote.generation == generation else { throw LGConnectError.message("The selected TV track changed. Send the track again.") }
+            guard remote.generation == command.generation, remote.track?.id == trackID else { throw LGConnectError.message("The selected TV track changed. Try again.") }
+            guard remote.receiverOnline else { throw LGConnectError.message("Open Resona TV on the television.") }
             if remote.state == "error" { throw LGConnectError.message(remote.error.isEmpty ? "The TV cannot play this stream." : remote.error) }
-            if playing ? remote.state == "playing" : ["ready", "paused", "playing"].contains(remote.state) { return }
+            // Older TVs omit appliedSequence. Keep state-based verification for those.
+            if (remote.appliedSequence ?? Int.max) >= (command.sequence ?? 0) {
+                switch state {
+                case .prepared where ["ready", "paused", "playing"].contains(remote.state): return remote
+                case .playing where remote.state == "playing": return remote
+                case .paused where ["paused", "ended"].contains(remote.state): return remote
+                default: break
+                }
+            }
             try await Task.sleep(nanoseconds: 400_000_000)
-        }
+        } while Date() < deadline
         throw LGConnectError.message("The TV is not ready. If prompted, press OK on the TV remote and try again.")
     }
 
@@ -370,6 +446,8 @@ final class LGConnectClient: ObservableObject {
         }
         busy = true; message = "Preparing your queue for LG. Keep Resona open…"
         var pausedHere = false, wasPlaying = false
+        var prepared: LGPlaybackSnapshot?
+        let expectedRevision = snapshot?.queueRevision
         defer { busy = false }
         do {
             let sourceID = model.trackID
@@ -382,19 +460,30 @@ final class LGConnectClient: ObservableObject {
             var tracks = queue.tracks.map(\.payload)
             let trackID = queue.tracks[queue.index].id
             let art = model.artwork
-            let encoded = art.flatMap(LGArtwork.dataURL)
+            var encoded = art.flatMap(LGArtwork.dataURL)
             if let encoded { tracks[queue.index]["artworkUrl"] = encoded }
             else if !model.artworkURL.isEmpty { tracks[queue.index]["artworkUrl"] = model.artworkURL }
             message = "Preparing \(tracks.count) track(s) on your LG…"
-            let loaded: CommandReply = try await request("/api/command", body: ["type": "load", "tracks": tracks, "index": queue.index, "autoplay": false])
-            try await waitFor(loaded.generation, playing: false)
+            var load: [String: Any] = ["type": "load", "tracks": tracks, "index": queue.index, "autoplay": false]
+            load["queueRevision"] = expectedRevision
+            // A full queue plus a large JPEG can exceed the receiver's 512 KiB
+            // request cap. Transfer the cover separately using the late-art path.
+            if encoded != nil, try JSONSerialization.data(withJSONObject: load, options: .withoutEscapingSlashes).count > 524288 {
+                encoded = nil
+                tracks[queue.index]["artworkUrl"] = queue.tracks[queue.index].artworkUrl ?? ""
+                load["tracks"] = tracks
+            }
+            let loaded: CommandReply = try await request("/api/command", body: load)
+            let target = try await waitFor(loaded, state: .prepared, trackID: trackID)
+            prepared = target
             guard player.currentItem === item else { throw LGConnectError.message("The iPhone track changed. Send the new track again.") }
             wasPlaying = player.rate > 0
             let position = TVPlaybackModel.validTime(player.currentTime().seconds)
             player.pause(); pausedHere = true
-            let _: CommandReply = try await request("/api/command", body: ["type": "seek", "position": position])
-            let _: CommandReply = try await request("/api/command", body: ["type": "play"])
-            try await waitFor(loaded.generation, playing: true)
+            var seek = target.transport("seek"); seek["position"] = position
+            let _: CommandReply = try await request("/api/command", body: seek)
+            let playing: CommandReply = try await request("/api/command", body: target.transport("play"))
+            try await waitFor(playing, state: .playing, trackID: trackID)
             guard player.currentItem === item && player.rate == 0 else { throw LGConnectError.message("Playback changed on your iPhone. Send the track again.") }
             castPlayer = player; castItem = item; isCasting = true; reachable = true; controlsTV = true
             artworkObservation?.cancel(); artworkTask?.cancel(); artworkRevision = 0
@@ -413,8 +502,10 @@ final class LGConnectClient: ObservableObject {
             if queue.skipped > 0 { message += " \(queue.skipped) unavailable track(s) skipped." }
             if queue.truncated { message += " The TV queue contains up to 100 tracks around the selected track." }
         } catch {
-            if pausedHere {
-                let _: CommandReply? = try? await request("/api/command", body: ["type": "pause"])
+            if pausedHere, let prepared {
+                if snapshot?.generation == prepared.generation {
+                    let _: CommandReply? = try? await request("/api/command", body: prepared.transport("pause"))
+                }
                 if wasPlaying && player.currentItem === item && player.rate == 0 { player.play() }
             }
             isCasting = false; message = error.localizedDescription
@@ -439,11 +530,18 @@ final class LGConnectClient: ObservableObject {
 
     func disconnect() async {
         guard !busy else { return }
+        busy = true; defer { busy = false }
         let _: AcceptedReply? = try? await request("/api/session", method: "DELETE")
         if let baseURL { removeToken(baseURL) }
         token = ""; paired = false; controlsTV = false; reachable = false; snapshot = nil; isCasting = false; rateObservation = nil
         artworkObservation?.cancel(); artworkObservation = nil; artworkTask?.cancel(); artworkTask = nil; sentArtwork = nil
         message = "Disconnected. Music already playing on the TV continues there."
+    }
+    func leaveTVControls() {
+        guard !busy else { return }
+        controlsTV = false; isCasting = false; rateObservation = nil
+        artworkObservation?.cancel(); artworkTask?.cancel(); sentArtwork = nil
+        message = "Controls are back on iPhone. Playback on the LG has not been changed."
     }
     private func keychainQuery(_ url: URL) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.themaxynator.resona.lgconnect", kSecAttrAccount as String: url.absoluteString]
@@ -515,6 +613,10 @@ struct LGConnectSettings: View {
                     DisclosureGroup("Session & DJ sets") { LGSessionToolsView(client: client, remote: remote) }
                 }
                 Button("Disconnect iPhone") { Task { await client.disconnect() } }.disabled(client.busy)
+            }
+            if client.controlsTV && (!client.paired || !client.reachable || client.snapshot?.receiverOnline != true ||
+                (client.snapshot?.track?.sourceId ?? "").isEmpty) {
+                Button("Use iPhone controls without starting audio") { client.leaveTVControls() }.disabled(client.busy)
             }
             if client.busy { ProgressView() }
             Text(client.message).font(.footnote).foregroundColor(.secondary)

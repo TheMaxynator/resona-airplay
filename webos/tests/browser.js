@@ -9,7 +9,8 @@ const { makeReceiver } = require('../app/receiver-server');
   const receiver = makeReceiver({ addresses: ['127.0.0.1'] });
   await new Promise(r => receiver.server.listen(0, '127.0.0.1', r));
   const base = 'http://127.0.0.1:' + receiver.server.address().port;
-  const options = fs.existsSync('/usr/bin/chromium') ? { executablePath: '/usr/bin/chromium' } : {};
+  const executablePath = process.env.RESONA_CHROMIUM || (fs.existsSync('/usr/lib/chromium/chromium') && fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
+  const options = executablePath ? { executablePath } : {};
   let browser;
   try { browser = await chromium.launch(options); }
   catch (error) { receiver.server.close(); throw error; }
@@ -106,7 +107,7 @@ const { makeReceiver } = require('../app/receiver-server');
         if (now - start < 2500) { requestAnimationFrame(frame); return; }
         clearTimeout(timeout); intervals.shift(); intervals.sort((a, b) => a - b);
         const median = intervals[Math.floor(intervals.length / 2)];
-        resolve({ environment: 'CI Chromium; not an LG hardware FPS measurement', estimatedFPS: 1000 / median,
+        resolve({ environment: 'Chromium; not an LG hardware FPS measurement', estimatedFPS: 1000 / median,
           medianFrameMs: median, p95FrameMs: intervals[Math.floor(intervals.length * .95)], framesOver33ms: intervals.filter(x => x > 33.4).length,
           sampledFrames: intervals.length, waveformDraws: document.getElementById('waveform-track').dataset.draws });
       }
@@ -250,6 +251,20 @@ const { makeReceiver } = require('../app/receiver-server');
     assert.equal(await tv.locator('#title img').count(), 0);
     assert.equal(await tv.locator('#cover').isVisible(), false);
     assert.equal(receiver.snapshot().index, 1);
+    await tv.waitForFunction(() => !document.getElementById('audio').paused);
+    await command({ type: 'pause' });
+    await tv.waitForFunction(() => document.getElementById('audio').paused);
+    const jumped = await command({ type: 'seek', position: 12 });
+    await tv.waitForFunction(() => {
+      const audio = document.getElementById('audio');
+      return audio.paused && !audio.seeking && Math.abs(audio.currentTime - 12) < .3;
+    });
+    const deadline = Date.now() + 4000;
+    while (receiver.snapshot().appliedSequence < jumped.sequence && Date.now() < deadline) await tv.waitForTimeout(100);
+    assert.ok(receiver.snapshot().appliedSequence >= jumped.sequence);
+    assert.ok(Math.abs(receiver.snapshot().position - 12) < .3);
+    await command({ type: 'stop' });
+    await tv.waitForFunction(() => !document.getElementById('audio').hasAttribute('src'));
     assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ result: 'passed', layouts: 5, progressModesPerLayout: ['auto', 'always'], waveform: 'static bitmaps with compositor-only progress', normalizedArtist: true, phoneWidths: [320, 390, 768], realAudio: 'MP3', controls: ['pair', 'play', 'pause', 'seek', 'layout', 'next', 'previous'], lateArtworkWithoutReload: true, autonomousQueue: true, sharedQueue: ['append', 'reorder', 'remove', 'play', 'two controllers'], session: ['chapters', 'bookmark and seek', 'resume', 'presets', 'sleep timer', 'up next', 'TV focus and back'], errors }, null, 2));
     console.log('PASS: pairing, real MP3 playback, pause/seek, layouts, late artwork without audio reload, next/previous, autonomous queue and safe text.');

@@ -54,6 +54,12 @@ final class TVDisplayTests: XCTestCase {
         let load = try XCTUnwrap(transport.recorded.first { $0["type"] as? String == "load" })
         let tracks = try XCTUnwrap(load["tracks"] as? [[String: Any]])
         XCTAssertEqual(tracks.count, 3); XCTAssertEqual(load["index"] as? Int, 1)
+        XCTAssertEqual(load["queueRevision"] as? Int, 1)
+        for operation in ["seek", "play"] {
+            let body = try XCTUnwrap(transport.recorded.first { $0["type"] as? String == operation })
+            XCTAssertEqual(body["generation"] as? Int, 17)
+            XCTAssertEqual(body["trackId"] as? String, "slot-2")
+        }
         XCTAssertEqual(tracks[1]["artworkUrl"] as? String, "https://example.org/two.jpg")
         XCTAssertEqual(tracks[1]["artist"] as? String, "Eva Vrijdag")
         XCTAssertEqual(tracks[1]["waveformUrl"] as? String, "https://wave.sndcdn.com/example.json")
@@ -145,10 +151,51 @@ final class TVDisplayTests: XCTestCase {
         defer { NotificationCenter.default.removeObserver(observer) }
         transport.setOffline(true); await client.returnToPhone()
         XCTAssertEqual(returns, 0); XCTAssertTrue(client.controlsTV)
-        transport.setOffline(false); await client.returnToPhone()
-        XCTAssertEqual(returns, 1); XCTAssertEqual(source, "42"); XCTAssertEqual(position, 47)
+        transport.setOffline(false)
+        transport.seed(["id":"current", "sourceId":"42", "title":"Current", "artist":"A"], position: 49)
+        await client.returnToPhone()
+        XCTAssertEqual(returns, 1); XCTAssertEqual(source, "42"); XCTAssertEqual(position, 49)
+        XCTAssertEqual(transport.recorded.last?["trackId"] as? String, "current")
+        XCTAssertEqual(transport.recorded.last?["generation"] as? Int, 17)
         XCTAssertFalse(client.controlsTV)
         await client.disconnect()
+    }
+
+    func testLGDoesNotStartLocalPlaybackWhenTheReceiverChangedTrack() async throws {
+        let transport = LGTestTransport()
+        LGTestURLProtocol.transport = transport
+        let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [LGTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); LGTestURLProtocol.transport = nil }
+        let client = LGConnectClient(session: session); client.address = "192.168.254.251"; client.code = "123456"
+        transport.seed(["id":"first", "sourceId":"42", "title":"First", "artist":"A"], position: 47)
+        await client.pair(); client.useTVInPlayer()
+        var returns = 0
+        let observer = NotificationCenter.default.addObserver(forName: Notification.Name("ResonaTVReturnLocal"), object: nil, queue: .main) { _ in returns += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        transport.seed(["id":"second", "sourceId":"43", "title":"Next", "artist":"B"], position: 1)
+        await client.returnToPhone()
+        XCTAssertEqual(returns, 0); XCTAssertTrue(client.controlsTV)
+        XCTAssertEqual(client.snapshot?.track?.id, "second")
+        client.leaveTVControls()
+        XCTAssertFalse(client.controlsTV); XCTAssertTrue(client.paired); XCTAssertEqual(returns, 0)
+        await client.disconnect()
+    }
+
+    func testLGQueueDeltaRequiresTheSameReceiverVersion() throws {
+        func decode(_ version: String, full: Bool) throws -> LGPlaybackSnapshot {
+            var value: [String: Any] = ["generation": 7, "queueRevision": 1, "queueVersion": version,
+                "receiverOnline": true, "state": "paused", "position": 60, "duration": 120, "error": "",
+                "preferences": ["layout": "studio", "dim": 0.4, "progress": true] as [String: Any]]
+            if full { value["queue"] = [["id":"slot", "title":"Set", "artist":"DJ"]] }
+            return try JSONDecoder().decode(LGPlaybackSnapshot.self, from: JSONSerialization.data(withJSONObject: value))
+        }
+        let first = try decode("aaaaaaaaaaaaaaaa:1:0", full: true)
+        var same = try decode("aaaaaaaaaaaaaaaa:1:0", full: false)
+        try same.restoreQueue(from: first)
+        XCTAssertEqual(same.queue?.first?.title, "Set")
+        var restarted = try decode("bbbbbbbbbbbbbbbb:1:0", full: false)
+        XCTAssertThrowsError(try restarted.restoreQueue(from: first))
     }
 
     func testLGAddressesStayInsideThePrivateHomeNetwork() throws {

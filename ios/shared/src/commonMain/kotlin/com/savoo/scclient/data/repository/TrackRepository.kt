@@ -87,7 +87,7 @@ class TrackRepository(
 
     suspend fun getTrack(id: Long): Track {
         val track = api.getTrack(id)
-        DebugLog.log(TAG, "getTrack($id): media=${track.media}, transcodings=${track.media?.transcodings?.size}")
+        DebugLog.log(TAG, "getTrack($id): transcodings=${track.media?.transcodings?.size}")
         return track
     }
 
