@@ -11,6 +11,6 @@ kotlin {
     jvmToolchain(17)
     val sources = sourceSets.getByName("main").kotlin
     sources.srcDir("../../ios/shared/src/commonMain/kotlin")
-    sources.include("**/TVRemoteSession.kt", "**/Json.kt", "**/BridgeContract.kt", "**/TrackTypes.kt", "**/QueueTypes.kt")
+    sources.include("**/TVRemoteSession.kt", "**/QueueSelection.kt", "**/Json.kt", "**/BridgeContract.kt", "**/TrackTypes.kt", "**/QueueTypes.kt")
 }
 application { mainClass.set("BridgeContractKt") }

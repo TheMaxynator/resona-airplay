@@ -163,8 +163,12 @@ class PlayerController(
         .map { list -> list.map { it.trackId }.toSet() }
         .stateIn(scope, SharingStarted.Eagerly, emptySet())
     private val _queueEntries = MutableStateFlow<List<QueueEntry>>(emptyList())
-    val queueEntries = combine(_queueEntries, TVRemoteSession.state) { local, remote ->
-        if (remote.active) remote.slots.map { it.entry } else local
+    private val tvQueueEntries = TVRemoteSession.state
+        .map { if (it.active) it.slots else null }
+        .distinctUntilChanged()
+        .map { slots -> slots?.map { it.entry } }
+    val queueEntries = combine(_queueEntries, tvQueueEntries) { local, remote ->
+        remote ?: local
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     private var tvResolveJob: kotlinx.coroutines.Job? = null
     private val _sleepTimerRemainingMs = MutableStateFlow<Long?>(null)
@@ -415,15 +419,13 @@ class PlayerController(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val mediaId = mediaItem?.mediaId?.toLongOrNull() ?: return
-            val track = queue.firstOrNull { it.track.id == mediaId }?.track
+            val idx = queueIndexOf(mediaId)
+            val track = queue.getOrNull(idx)?.track
             DebugLog.log(TAG, "onMediaItemTransition: id=$mediaId title=${track?.title} reason=$reason pending=${isPending(mediaItem)} queueIndex(before)=$queueIndex")
             if (track != null) {
-                val idx = queueIndexOf(mediaId)
-                if (idx >= 0) {
-                    queueIndex = idx
-                    updateQueueState()
-                    maybeExtendQueue()
-                }
+                queueIndex = idx
+                updateQueueState()
+                maybeExtendQueue()
 
                 // replaceMediaItem() (used to swap a resolved "pending" placeholder for the real URL) fires this same
                 // callback with reason=PLAYLIST_CHANGED even when nothing the user asked for actually changed. Treating
@@ -723,7 +725,7 @@ class PlayerController(
                     // If this neighbour became the current item while we were resolving it, recover it the same way the
                     // reactive path does - see the comment there for why seekTo() is needed, not just prepare().
                     controller?.let {
-                        if (it.currentMediaItem?.mediaId?.toLongOrNull() == mediaId) {
+                        if (it.currentMediaItemIndex == idx && it.currentMediaItem?.mediaId?.toLongOrNull() == mediaId) {
                             it.seekTo(idx, 0L)
                             it.prepare()
                             if (it.playWhenReady) it.play()
@@ -888,7 +890,8 @@ class PlayerController(
         startPositionMs: Long = 0L,
     ) {
         if (sourceTracks.isEmpty()) return
-        val requested = sourceTracks[startIndex.coerceIn(0, sourceTracks.lastIndex)]
+        val sourceIndex = startIndex.coerceIn(0, sourceTracks.lastIndex)
+        val requested = sourceTracks[sourceIndex]
         if (startExact && startPositionMs == 0L && expandIfCurrent(requested.id)) return
         if (sendTVTracks(sourceTracks, "load", startIndex = startIndex, startPositionMs = startPositionMs)) return
         if (startExact) {
@@ -899,12 +902,11 @@ class PlayerController(
                 return
             }
         }
-        val tracks = sourceTracks.filter { knownReason(it) == null }
+        val (tracks, clampedStart) = playableQueue(sourceTracks, sourceIndex) { knownReason(it) == null }
         if (tracks.isEmpty()) {
             _skippedTrackEvents.tryEmit(SkippedTrack(requested, knownReason(requested)))
             return
         }
-        val clampedStart = tracks.indexOfFirst { it.id == requested.id }.coerceAtLeast(0).coerceAtMost(tracks.lastIndex)
         currentQueueTag = tag
         favoritesContinuation = null
 
@@ -1508,9 +1510,14 @@ class PlayerController(
     }
 
     private fun doPlay(track: Track, requestIndex: Int, requestId: Long, startPositionMs: Long = 0L) {
+        val slotId = queue.getOrNull(requestIndex)?.id ?: return
         scope.launch {
             val resolved = resolveTrack(track)
             if (requestId != playRequestId) return@launch
+            if (TVRemoteSession.state.value.active) {
+                _state.update { it.copy(loadingTrackId = null, isBuffering = false) }
+                return@launch
+            }
             if (resolved == null) {
                 _state.update { it.copy(loadingTrackId = null) }
                 skipDueToFailure(track, requestIndex)
@@ -1522,11 +1529,13 @@ class PlayerController(
             playerCommandMutex.withLock {
                 if (requestId != playRequestId) return@withLock
 
-                // toggleShuffle() reorders `queue` without issuing a new play request, so requestIndex
-                // can be stale by the time a slow resolve finishes - trusting it would drop this track's
-                // real URL onto whatever now sits at that position and play the wrong song.
-                val index = queue.indexOfFirst { it.track.id == fullTrack.id }
-                    .takeIf { it >= 0 } ?: requestIndex.coerceIn(0, queue.lastIndex.coerceAtLeast(0))
+                // A shuffle can move this slot while the stream resolves. The track ID
+                // alone is ambiguous for duplicate songs. Never reuse a removed slot.
+                val index = queue.indexOfSlot(slotId)
+                if (index < 0 || TVRemoteSession.state.value.active) {
+                    _state.update { it.copy(loadingTrackId = null, isBuffering = false) }
+                    return@withLock
+                }
                 queueIndex = index
                 adoptResolvedTrack(index, fullTrack)
 

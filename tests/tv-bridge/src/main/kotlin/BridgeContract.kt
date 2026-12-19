@@ -2,8 +2,21 @@ import com.savoo.scclient.compat.JSONObject
 import com.savoo.scclient.player.TVRemoteSession
 import com.savoo.scclient.player.tvQueueStart
 import com.savoo.scclient.player.canSendTo
+import com.savoo.scclient.data.model.Track
+import com.savoo.scclient.player.QueueEntry
+import com.savoo.scclient.player.playableQueue
+import com.savoo.scclient.player.indexOfSlot
 
 fun main() {
+    val repeated = Track(id = 42L)
+    val playlist = listOf(repeated, Track(id = 43L), Track(id = 44L), repeated)
+    val (playable, start) = playableQueue(playlist, 3) { it.id != 43L }
+    check(start == 2 && playable[start] == repeated)
+    check(playableQueue(playlist, 1) { it.id != 43L }.second == 0)
+    val entries = playable.mapIndexed { i, track -> QueueEntry(i.toLong(), track) }
+    val chosen = entries[start].id
+    check(entries.reversed().indexOfSlot(chosen) == 0)
+    check(entries.dropLast(1).indexOfSlot(chosen) == -1)
     for (size in listOf(1, 25, 99, 100, 101, 600)) for (index in 0 until size) {
         val start = tvQueueStart(index, size)
         check(start >= 0 && start + minOf(size, 100) <= size && index in start until start + 100)
