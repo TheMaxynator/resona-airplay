@@ -1,6 +1,12 @@
 # Resona TV for rooted LG webOS
 
-Version **0.3.0**, a hardware-test candidate for webOS 23. The television plays audio directly and draws the square cover over a blurred, dimmed version of the same image. It provides Cinema, Gallery, Ambient, Night and Studio layouts, progress, TV remote controls and a PIN-paired phone remote. A resolved queue of up to 100 tracks can advance on the TV without keeping the phone awake.
+Version **0.3.1**, a hardware-test candidate for webOS 23. The television plays audio directly and draws the square cover over a blurred, dimmed version of the same image. It provides Cinema, Gallery, Ambient, Night and Studio layouts, progress, TV remote controls and a PIN-paired phone remote. A resolved queue of up to 100 tracks can advance on the TV without keeping the phone awake.
+
+### Updating from 0.3.0
+
+Refresh the existing Homebrew Channel repository, update Resona TV and reopen the app. No new repository or pairing is required for a normal update. Keep the LG and iPhone on the same trusted network.
+
+Protocol 1 clients may pass the last `queueVersion` as `knownQueue` on compact state requests. Only reuse the cached queue when the versions match exactly. A new receiver process changes this opaque value even when the numeric revision repeats. Playback commands can carry `generation` and `trackId`. A stale target returns HTTP 409. A successful command returns a sequence number. Wait for `appliedSequence` to reach it and verify state, generation and track before resuming on another device.
 
 ## Gallery appearance
 
@@ -16,11 +22,11 @@ https://raw.githubusercontent.com/TheMaxynator/resona-airplay/main/repo.json
 
 It lists Resona TV with its version, root requirement, icon, release download and SHA-256 checksum. New versions are published only after the receiver, Node 12 and browser checks pass. Refresh Homebrew Channel's app list to discover updates. Published IPKs are kept immutable: increment `app/appinfo.json` for a new application version. The publisher updates the index using the already-published bytes on retries. The first release is labelled as a test/pre-release on GitHub.
 
-1. Use your existing rooted-TV connection in [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop) to install `com.themaxynator.resonatv_0.3.0_all.ipk`.
+1. Use your existing rooted-TV connection in [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop) to install `com.themaxynator.resonatv_0.3.1_all.ipk`.
 2. Ensure Homebrew Channel is installed and working as root. Launch **Resona TV** on the television. The app starts its bundled receiver through Homebrew Channel's documented `exec` method. No boot hook or firewall changes are installed.
 3. The TV shows a six-digit code and an address/QR code. Keep the TV app open. Your iPhone and TV need the same reachable home network. If no IP can be detected, look up the TV's IPv4 address in its network settings; use `http://TV-IP:42700/remote`.
 4. For an initial hardware check, open that address in Safari, enter the code, expand **Testgeluid of eigen audiolink** and select **Testgeluid afspelen**. This plays a bundled, quiet 20-second test tone and example cover.
-5. Install **Resona TV 2.2.0 build 23** on the iPhone using your usual signing method. Open its **TV** button, select **LG app**, enter the TV IPv4 address and code, then select **Send iPhone queue to LG** while an online track is loaded. Allow local-network access if iOS asks. Stop AirPlay/Screen Mirroring for this mode.
+5. Install **Resona TV 2.3.0 build 24** on the iPhone using your usual signing method. Open its **TV** button, select **LG app**, enter the TV IPv4 address and code, then select **Send iPhone queue to LG** while an online track is loaded. Allow local-network access if iOS asks. Stop AirPlay/Screen Mirroring for this mode.
 
 Covers now have a remote-URL fallback and a correctly scaled, size-bounded JPEG. Artwork arriving after handoff is sent separately, without restarting audio. Generation, queue-slot and revision guards prevent old artwork from replacing the next track. The TV button sits at the lower right above the actual player/dock height.
 
@@ -40,7 +46,7 @@ Version 2.0.3 remains compatible with progress settings and readable uploader na
 
 ## Verification
 
-The automated `webOS receiver` workflow runs protocol/security tests and a Chromium browser test with real MP3 decoding. The browser test pairs a phone, starts audio, pauses, seeks, selects and captures all four layouts, checks widths 320/390/768, closes the phone and verifies that the TV advances to the next queued track. It also checks that track text cannot inject HTML. Native Swift typechecking, simulator tests and a complete device IPA build run separately in `AirPlay iOS`.
+The automated `webOS receiver` workflow runs protocol/security tests and a Chromium browser test with real MP3 decoding. The browser test pairs a phone, starts audio, pauses, seeks, selects and captures all five layouts, checks widths 320/390/768, closes the phone and verifies that the TV advances to the next queued track. It also checks that track text cannot inject HTML. Native Swift typechecking, simulator tests and a complete device IPA build run separately in `AirPlay iOS`.
 
 Passing browser tests establishes the implementation's behavior, not LG hardware compatibility. Still required on the actual TV: Homebrew bootstrap/Node availability, local port reachability, SoundCloud HLS/audio decoding, TV-remote key mapping, app suspension/relaunch and the OLED screensaver.
 

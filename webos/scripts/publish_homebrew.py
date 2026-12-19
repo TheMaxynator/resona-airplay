@@ -104,22 +104,16 @@ def main():
             gh("release", "upload", tag, *metadata, "--repo", repository, "--clobber")
         else:
             notes = output / "release-notes.md"
-            notes.write_text(f"Resona TV {version}: Studio, chapters and session tools.\n\n"
-                             "Gallery is the default for new installations; existing preferences are retained. Studio adds a wide precomputed waveform, chapter markers and the current chapter. "
-                             "Open Session from the toolbar or press Up from the idle screen for chapters, bookmarks, the current/upcoming queue, presets and a sleep timer. Back closes it; it hides after 30 seconds without interaction.\n\n"
-                             "The companion iPhone 2.2.0 (build 23) forwards labelled timestamps from SoundCloud descriptions and adds Session & DJ sets in LG TV Connect. "
-                             "Only valid labelled timestamps are converted; at least two are required. Manual imports can provide chapterText. No tracklist is guessed. "
-                             "Queue chapter metadata is bounded, with extra space reserved for the selected track.\n\n"
-                             "Bookmarks and listening positions survive receiver restarts and follow the original SoundCloud track ID across queue transfers. "
-                             "Resume is explicit and seeks the currently loaded stream; it never stores an expiring URL or restores a queue automatically. "
-                             "History is capped at 100 tracks and 20 bookmarks per track, with checkpoints every 15 seconds and on pause/track changes. Repeated paused reports do not rewrite storage.\n\n"
-                             "The sleep timer pauses audio after 15/30/60/90 minutes or at the end of the current track. It does not turn off the television. "
-                             "End-of-track sleep suppresses automatic queue advancement and cancels on a manual track change. "
-                             "Gallery/DJ-set/Night presets retain the other layouts' progress choices. The optional Up next card appears near the end and stays hidden when end-of-track sleep is active.\n\n"
-                             "The waveform is still a cached bitmap, with no FFT, second decoder or continuous JavaScript rendering loop. "
-                             "The web remote now polls compact artwork metadata. Receiver tests, actual Node 12 compatibility and real-MP3 browser regressions gate publication; "
-                             "Gallery/Studio/Session frame samples are CI measurements, not physical G3 FPS claims. "
-                             "The native IPA and hardware testing are verified separately. Update using the existing Homebrew repository and reopen Resona TV.\n")
+            notes.write_text(
+                f"Resona TV {version} improves queue sync, seeking and handoff to iPhone.\n\n"
+                "Update through the existing Homebrew Channel repository and reopen Resona TV. "
+                "Existing pairings and preferences are retained. The companion iPhone app is Resona TV 2.3.0 (build 24), based on Resona v2.1.\n\n"
+                "- The display confirms applied playback commands so the phone can resume at the paused position.\n"
+                "- Delayed commands and reports are checked against the selected track. Rapid seeks are combined.\n"
+                "- Paired clients reuse unchanged queues, including long DJ sets with chapters. A receiver restart invalidates old queues.\n"
+                "- Stopping playback releases the audio source. End-of-track sleep no longer repeats pause commands.\n\n"
+                "Tested with the receiver suite, Node 12 and real MP3 playback in Chromium. Physical LG performance and iPhone builds are verified separately.\n"
+            )
             gh("release", "create", tag, str(ipk), *metadata, "--repo", repository,
                "--target", os.environ["GITHUB_SHA"], "--title", "Resona TV (webOS) " + version,
                "--notes-file", str(notes), "--prerelease")

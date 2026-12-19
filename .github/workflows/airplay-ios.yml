@@ -61,12 +61,15 @@ jobs:
           mkdir -p build/ipa/Payload
           cp -R build/device/Build/Products/Debug-iphoneos/Resona.app build/ipa/Payload/
           cd build/ipa
-          zip -qry ../Resona-TV-2.2.0.ipa Payload
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/Resona.app/Info.plist)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "IPA_NAME=Resona-TV-$version" >> "$GITHUB_ENV"
+          zip -qry "../Resona-TV-$version.ipa" Payload
       - name: Upload unsigned test IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Resona-TV-2.2.0-unsigned
-          path: ios/iosApp/build/Resona-TV-2.2.0.ipa
+          name: ${{ env.IPA_NAME }}-unsigned
+          path: ios/iosApp/build/${{ env.IPA_NAME }}.ipa
           if-no-files-found: error
           retention-days: 30
       - name: Upload test results and logs

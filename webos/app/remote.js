@@ -2,6 +2,7 @@
   'use strict';
   var token = localStorage.getItem('resona-tv-token') || '';
   var snapshot = null, interacting = false, updating = false, retryAt = 0, failures = 0, queueKey = '';
+  var scrubTarget = null, refreshPending = false;
   var pairSection = document.getElementById('pair-section'), pairedSection = document.getElementById('paired-section');
   var sessionElement = document.createElement('section'); sessionElement.id = 'remote-session'; sessionElement.className = 'session-tools';
   document.querySelector('.queue-section').insertAdjacentElement('beforebegin', sessionElement);
@@ -13,7 +14,10 @@
   upNext.addEventListener('change', function () { command({ type: 'preferences', preferences: { upNext: upNext.checked } }); });
   function text(id, value) { var element = document.getElementById(id); if (element.textContent !== value) element.textContent = value; }
   function message(value) { var node = document.getElementById('remote-message'); node.hidden = !value; node.textContent = value || ''; }
-  function pairing() { pairSection.hidden = !!token; pairedSection.hidden = !token; text('connection', token ? 'Verbinden…' : 'Niet gekoppeld'); }
+  function pairing() {
+    snapshot = null; queueKey = ''; scrubTarget = null; interacting = false;
+    pairSection.hidden = !!token; pairedSection.hidden = !token; text('connection', token ? 'Verbinden…' : 'Niet gekoppeld');
+  }
   async function api(route, data, method) {
     var controller = new AbortController(), timeout = setTimeout(function () { controller.abort(); }, 6000);
     var response, result;
@@ -27,7 +31,7 @@
   async function command(value) { try { var result = await api('/api/command', value); message(''); await update(true); return result; } catch (error) { await update(true); message(error.message); } }
   function time(value) { value = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0; return (value >= 3600 ? Math.floor(value / 3600) + ':' + String(Math.floor(value / 60) % 60).padStart(2, '0') : Math.floor(value / 60)) + ':' + String(value % 60).padStart(2, '0'); }
   function renderQueue() {
-    var key = JSON.stringify(snapshot.queue) + '|' + snapshot.queueRevision + '|' + snapshot.receiverOnline;
+    var key = (snapshot.queueVersion || JSON.stringify(snapshot.queue)) + '|' + snapshot.receiverOnline;
     if (key === queueKey) return; queueKey = key;
     var list = document.getElementById('queue-list'), focused = document.activeElement;
     var focusKey = focused && focused.dataset.queueId, focusAction = focused && focused.dataset.action;
@@ -35,7 +39,7 @@
     snapshot.queue.forEach(function (item, index) {
       var row = document.createElement('li'), play = document.createElement('button'), artist = document.createElement('small');
       row.className = item.current ? 'current' : '';
-      play.className = 'queue-title'; play.textContent = item.title; artist.textContent = item.artist; play.appendChild(artist);
+      play.className = 'queue-title'; play.disabled = !snapshot.receiverOnline; play.textContent = item.title; artist.textContent = item.artist; play.appendChild(artist);
       play.setAttribute('aria-label', 'Speel ' + item.title); play.dataset.queueId = item.id; play.dataset.action = 'play';
       play.addEventListener('click', function () { editQueue('queue-play', item.id); }); row.appendChild(play);
       var actions = document.createElement('div'); actions.className = 'queue-actions';
@@ -63,10 +67,16 @@
     command(body);
   }
   async function update(force) {
-    if (!token || updating || (!force && Date.now() < retryAt)) return;
+    if (!token || (!force && Date.now() < retryAt)) return;
+    if (updating) { if (force) refreshPending = true; return; }
     updating = true;
+    var expectedToken = token;
     try {
-      snapshot = await api('/api/state?compact=1'); failures = 0; retryAt = 0;
+      var known = snapshot && snapshot.queueVersion || '';
+      var next = await api('/api/state?compact=1&knownQueue=' + encodeURIComponent(known));
+      if (token !== expectedToken) return;
+      if (!next.queue && known && next.queueVersion === known) next.queue = snapshot.queue;
+      snapshot = next; failures = 0; retryAt = 0;
       var track = snapshot.track, cover = document.getElementById('remote-cover');
       text('connection', snapshot.receiverOnline ? 'Verbonden met LG' : 'Tv-app gesloten'); document.getElementById('connection').classList.toggle('online', snapshot.receiverOnline);
       text('remote-title', track ? track.title : 'Kies je muziek.'); text('remote-artist', track ? track.artist : 'Stuur een nummer vanuit Resona of begin met de test hieronder.');
@@ -75,9 +85,10 @@
       text('remote-toggle', snapshot.state === 'playing' ? 'Pauzeren' : 'Afspelen');
       document.querySelectorAll('.transport button').forEach(function (button) { button.disabled = !track || !snapshot.receiverOnline; });
       document.getElementById('remote-next').disabled = !track || !snapshot.receiverOnline || snapshot.index + 1 >= snapshot.queue.length;
-      var seek = document.getElementById('seek'); seek.disabled = !track || snapshot.duration <= 0;
+      var seek = document.getElementById('seek'); seek.disabled = !track || !snapshot.receiverOnline || snapshot.duration <= 0;
       if (!interacting) { seek.max = Math.max(1, snapshot.duration); seek.value = snapshot.position; }
-      text('remote-elapsed', time(snapshot.position)); text('remote-duration', time(snapshot.duration));
+      if (!interacting) text('remote-elapsed', time(snapshot.position));
+      text('remote-duration', time(snapshot.duration));
       text('playback-status', snapshot.error || ({ loading: 'Nummer laden…', buffering: 'Even bufferen…', ready: 'Klaar om af te spelen', ended: 'Einde van de wachtrij' }[snapshot.state] || ''));
       if (document.activeElement !== document.getElementById('dimming')) document.getElementById('dimming').value = Math.round(snapshot.preferences.dim * 100);
       text('dim-label', Math.round(snapshot.preferences.dim * 100) + '%');
@@ -88,16 +99,19 @@
       session.render(snapshot, track, snapshot.position);
       text('waveform-hint', track && track.waveformAvailable ? 'Vooraf berekende golfvorm die de afspeelpositie volgt.' : 'Geen golfvormgegevens voor dit nummer; de voortgangslijn blijft beschikbaar.');
       renderQueue();
-      document.querySelectorAll('#queue-list button').forEach(function (button) { button.disabled = !snapshot.receiverOnline || button.dataset.unavailable === '1'; });
       if (document.getElementById('remote-message').dataset.network === '1') { message(''); document.getElementById('remote-message').dataset.network = ''; }
       document.getElementById('queue-empty').hidden = snapshot.queue.length > 0;
     } catch (error) {
       failures++; retryAt = Date.now() + Math.min(15000, Math.pow(2, Math.min(failures, 4)) * 1000);
       text('connection', token ? 'Opnieuw verbinden…' : 'Niet gekoppeld'); document.getElementById('connection').classList.remove('online');
-      document.querySelectorAll('.transport button, #queue-list button').forEach(function (button) { button.disabled = true; });
+      queueKey = '';
+      document.querySelectorAll('.transport button, #queue-list button, #seek, #remote-session button').forEach(function (button) { button.disabled = true; });
       message(token ? 'De tv is tijdelijk niet bereikbaar. Controleer de verbinding en open Resona TV op de televisie.' : error.message);
       document.getElementById('remote-message').dataset.network = '1';
-    } finally { updating = false; }
+    } finally {
+      updating = false;
+      if (refreshPending) { refreshPending = false; update(true); }
+    }
   }
   document.getElementById('retry').addEventListener('click', function () { update(true); });
   document.getElementById('pair-form').addEventListener('submit', async function (event) {
@@ -108,8 +122,16 @@
   document.getElementById('remote-toggle').addEventListener('click', function () { command({ type: snapshot && snapshot.state === 'playing' ? 'pause' : 'play' }); });
   document.getElementById('remote-previous').addEventListener('click', function () { command({ type: 'previous' }); });
   document.getElementById('remote-next').addEventListener('click', function () { command({ type: 'next' }); });
-  document.getElementById('seek').addEventListener('input', function (event) { interacting = true; text('remote-elapsed', time(Number(event.target.value))); });
-  document.getElementById('seek').addEventListener('change', function (event) { interacting = false; command({ type: 'seek', position: Number(event.target.value) }); });
+  document.getElementById('seek').addEventListener('input', function (event) {
+    if (!interacting) scrubTarget = snapshot;
+    interacting = true; text('remote-elapsed', time(Number(event.target.value)));
+  });
+  document.getElementById('seek').addEventListener('change', function (event) {
+    var target = scrubTarget || snapshot;
+    interacting = false; scrubTarget = null;
+    if (target && target.track) command({ type: 'seek', position: Number(event.target.value), generation: target.generation, trackId: target.track.id });
+  });
+  document.getElementById('seek').addEventListener('pointercancel', function () { interacting = false; scrubTarget = null; });
   document.getElementById('remote-layout').addEventListener('change', function (event) { command({ type: 'preferences', preferences: { layout: event.target.value } }); });
   document.getElementById('dimming').addEventListener('input', function (event) { text('dim-label', event.target.value + '%'); });
   document.getElementById('dimming').addEventListener('change', function (event) { command({ type: 'preferences', preferences: { dim: Number(event.target.value) / 100 } }); });

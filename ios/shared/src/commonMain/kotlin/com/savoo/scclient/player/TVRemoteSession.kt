@@ -18,8 +18,18 @@ data class TVRemoteState(
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val queueRevision: Long = -1,
+    val queueVersion: String = "",
+    val generation: Long = -1,
     val message: String = "",
 )
+
+// Keep the full list if it fits. On longer lists favour upcoming tracks but
+// use any spare slots at the end of the list for previous tracks.
+internal fun tvQueueStart(index: Int, size: Int) = (index - 10).coerceIn(0, (size - 100).coerceAtLeast(0))
+
+internal fun TVRemoteState.canSendTo(latest: TVRemoteState) =
+    latest.active && latest.online && latest.queueRevision == queueRevision &&
+        latest.queueVersion.substringBefore(':') == queueVersion.substringBefore(':')
 
 // The receiver owns this queue. Local AVPlayer state remains separate, so a
 // network interruption can never silently turn TV controls into local playback.
@@ -48,24 +58,39 @@ object TVRemoteSession {
                 waveformUrl = item.optString("waveformUrl").takeIf { it.startsWith("https://wave.sndcdn.com/") },
             )))
         }
-        val queue = root.optJSONArray("queue") ?: JSONArray()
-        val reuseQueue = root.optLong("queueRevision", -1) >= 0 && root.optLong("queueRevision", -1) == mutable.value.queueRevision
-        val slots = if (root.has("queue") && !reuseQueue) (0 until queue.length().coerceAtMost(100)).mapNotNull { queue.optJSONObject(it)?.let(::decode) } else mutable.value.slots
+        val previous = mutable.value
+        val queue = root.optJSONArray("queue")
+        val version = root.optString("queueVersion", if (queue == null) previous.queueVersion else "")
+        val revision = root.optLong("queueRevision", previous.queueRevision)
+        // Old receivers can repeat a revision after restart. An explicit queue
+        // always wins. A delta must identify the list that it is based on.
+        if (queue == null && (revision != previous.queueRevision || version != previous.queueVersion)) return
+        val slots = if (queue != null) (0 until queue.length().coerceAtMost(100)).mapNotNull {
+            queue.optJSONObject(it)?.let(::decode)
+        } else previous.slots
         val current = root.optJSONObject("track")?.let(::decode)?.entry?.track
-        val liveKeys = slots.mapTo(mutableSetOf()) { it.key }
-        root.optJSONObject("track")?.optString("id")?.let { liveKeys.add(it) }
-        slotIds.keys.retainAll(liveKeys)
+        if (queue != null) {
+            val liveKeys = slots.mapTo(mutableSetOf()) { it.key }
+            root.optJSONObject("track")?.optString("id")?.let { liveKeys.add(it) }
+            slotIds.keys.retainAll(liveKeys)
+        }
         mutable.value = TVRemoteState(
             active = true, online = root.optBoolean("online"), state = root.optString("state", mutable.value.state),
             track = if (root.has("track")) current else mutable.value.track, slots = slots, index = root.optInt("index", mutable.value.index),
             positionMs = millis(root.optDouble("position", mutable.value.positionMs / 1000.0)), durationMs = millis(root.optDouble("duration", mutable.value.durationMs / 1000.0)),
-            queueRevision = root.optLong("queueRevision", mutable.value.queueRevision), message = root.optString("message"),
+            queueRevision = revision, queueVersion = version,
+            generation = root.optLong("generation", previous.generation), message = root.optString("message"),
         )
     }
 
     fun command(type: String, positionMs: Long? = null): Boolean {
-        if (!mutable.value.active) return false
+        val current = mutable.value
+        if (!current.active) return false
         val body = JSONObject().put("type", type)
+        if (current.generation >= 0 && type in listOf("seek", "play", "pause", "next", "previous", "retry", "stop")) {
+            body.put("generation", current.generation)
+            current.slots.getOrNull(current.index)?.let { body.put("trackId", it.key) }
+        }
         if (positionMs != null) body.put("position", positionMs.coerceAtLeast(0) / 1000.0)
         send?.invoke(body.toString()); return true
     }

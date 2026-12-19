@@ -1,6 +1,14 @@
 # Resona TV / AirPlay fork
 
-An experimental iOS and rooted-LG-webOS fork of [savo-o/resona](https://github.com/savo-o/resona), based on Resona **v2.0**, source `0adbfd1`. See the [original README](https://github.com/savo-o/resona/blob/v2.0/README.md) for upstream features.
+An experimental iOS and rooted-LG-webOS fork of [savo-o/resona](https://github.com/savo-o/resona), based on [Resona v2.1](https://github.com/savo-o/resona/releases/tag/v2.1), source `9787f75`. See the [original README](https://github.com/savo-o/resona/blob/v2.1/README.md) for upstream features.
+
+## Resona TV 2.3.0 and LG receiver 0.3.1
+
+This release brings the v2.1 SoundCloud session and track authorization changes to the fork. Update the LG app from your existing Homebrew source and reopen it. The iPhone app uses the same bundle ID as before. Both ends still accept the previous protocol.
+
+- A queue of up to 100 tracks now stays intact even if you start near the end. For longer playlists the selection includes at least ten previous tracks when available, filling spare space with earlier tracks. Unavailable tracks found during a local preload can no longer trigger repeated removals on the LG.
+- The receiver confirms when playback commands have reached the display. Returning to the phone waits for the TV to pause and uses its confirmed position. A late seek, pause or end report cannot advance a different track. If the receiver is unavailable, you can release the controls without starting audio.
+- Controllers reuse the unchanged queue between updates. A restarted TV supplies a new queue identity. Repeated seeks are combined and the display releases the audio resource on stop.
 
 ## Three television modes
 
@@ -22,11 +30,11 @@ https://raw.githubusercontent.com/TheMaxynator/resona-airplay/main/repo.json
 
 It publishes the current app version, icon, GitHub release download and exact SHA-256 checksum. TV releases are published only after protocol tests, a Node 12 compatibility check and a real-MP3 browser test pass. Refresh Homebrew Channel to discover subsequent versions. Existing IPKs are immutable; a new app version requires incrementing `webos/app/appinfo.json` and keeping the receiver and bootstrap version checks in sync. The catalog is updated from the actual published bytes.
 
-The **0.3.0** LG package is an early hardware-test candidate for a rooted webOS 23 TV with Homebrew Channel working as root. Open **Resona TV** on the television, scan its QR code or open the displayed address on your phone, then enter the six-digit code. The phone remote includes a bundled quiet test tone and controls for playback, position, layout and dimming. Installation and hardware checks are detailed in [webos/README.md](webos/README.md).
+The **0.3.1** LG package is an early hardware-test candidate for a rooted webOS 23 TV with Homebrew Channel working as root. Open **Resona TV** on the television, scan its QR code or open the displayed address on your phone, then enter the six-digit code. The phone remote includes a bundled quiet test tone and controls for playback, position, layout and dimming. Installation and hardware checks are detailed in [webos/README.md](webos/README.md).
 
 ## Companion iPhone build
 
-The **2.2.0, build 23** iPhone candidate adds **LG app → LG TV Connect**. Install its unsigned IPA with your usual signing method, enter the TV's private IPv4 address and pairing code, and select **Send iPhone queue to LG**. Stop AirPlay/Screen Mirroring for this mode. The TV prepares the stream before the iPhone pauses; failed transfers can restore the original local track. Starting local playback while connected pauses the receiver. Pairing credentials are kept in Keychain; local HTTP exceptions are limited to private LAN ranges.
+The **2.3.0, build 24** iPhone candidate includes **LG app → LG TV Connect**. Install its unsigned IPA with your usual signing method, enter the TV's private IPv4 address and pairing code, and select **Send iPhone queue to LG**. Stop AirPlay/Screen Mirroring for this mode. The TV prepares the stream before the iPhone pauses; failed transfers can restore the original local track. Starting local playback while connected pauses the receiver. Pairing credentials are kept in Keychain; local HTTP exceptions are limited to private LAN ranges.
 
 The first handoff transfers a resolved queue of up to 100 online tracks, preserving order and duplicate slots. While LG is active, the existing iPhone mini player, full player and queue follow the receiver. Play, pause, seek, next and previous control the TV. New selections, Play Next and Add to Queue are resolved through the signed-in iPhone account and sent to the receiver; credentials stay on the phone. Queue edits from multiple controllers use a revision check, so a slow operation cannot overwrite someone else's newer queue.
 
@@ -52,7 +60,11 @@ The updated iPhone forwards only timestamp-bearing lines from SoundCloud descrip
 
 Bookmarks and last positions are stored locally on the TV for up to 100 tracks and 20 bookmarks per track. Original SoundCloud IDs keep them attached to a set after transferring a fresh queue. **Resume** explicitly seeks the currently loaded stream; it does not persist URLs or restore playback/queues automatically. Playback checkpoints are throttled to 15 seconds, forced on meaningful pause/track changes and skipped when unchanged. Timer state is session-only. A sleep timer pauses audio after the selected duration or at the end of the current track, without powering off the TV; end-of-track sleep cancels when choosing a different track.
 
-## Verified and pending
+## Verification
+
+See the [iOS workflow](https://github.com/TheMaxynator/resona-airplay/actions/workflows/airplay-ios.yml) and [webOS workflow](https://github.com/TheMaxynator/resona-airplay/actions/workflows/webos.yml) for build-specific checks. For a hardware check, start in the last third of a playlist, scrub and pause from two controllers, then return playback to the iPhone. Verify the selected track and time and check that only one device plays. Try a TV app restart while paired and verify that the old queue disappears.
+
+### Previous release results and hardware coverage
 
 - The [0.3.0 webOS workflow](https://github.com/TheMaxynator/resona-airplay/actions/runs/43629047579) passed **31 receiver tests**, actual Node 12 compatibility, the real-MP3 browser regression, package creation and Homebrew publication. The browser checked all five LG layouts with both progress modes, two-controller queue edits, chapters, bookmarks, resume, presets, sleep, Up next, TV focus/Back, late artwork and autonomous queue advancement. No page errors were reported. Studio and Session screenshots were visually inspected.
 - In the separate short Gallery / Studio / open-Session samples, the median frame interval was **16.7 ms** (about 60 FPS); p95 was **16.8 / 16.8 / 16.7 ms**. Frames above 33.4 ms were **0 / 1 / 0** across **150 / 147 / 150** samples. Each waveform bitmap was drawn once. These are CI Chromium measurements, not physical LG G3 FPS measurements.

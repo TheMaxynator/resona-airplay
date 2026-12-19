@@ -459,6 +459,19 @@
     <string name="settings_client_id">Обновить Client ID</string>
     <string name="settings_client_id_desc">Нужно только если есть проблемы с приложением или ошибка 401</string>
     <string name="settings_client_id_refreshed">Client ID обновлён</string>
+    <string name="settings_client_id_advanced">Расширенные действия с Client ID</string>
+    <string name="settings_client_id_advanced_desc">Обновить, удалить или задать Client ID вручную</string>
+    <string name="settings_client_id_current">Текущий Client ID</string>
+    <string name="settings_client_id_empty">Не задан</string>
+    <string name="settings_client_id_copy">Скопировать Client ID</string>
+    <string name="settings_client_id_delete">Удалить сохранённый Client ID</string>
+    <string name="settings_client_id_delete_hint">При следующем запросе новый Client ID будет получен автоматически.</string>
+    <string name="settings_client_id_manual">Client ID вручную</string>
+    <string name="settings_client_id_format">32 латинские буквы или цифры</string>
+    <string name="settings_client_id_save">Сохранить Client ID</string>
+    <string name="settings_client_id_saved">Client ID сохранён</string>
+    <string name="settings_client_id_cleared">Сохранённый Client ID удалён</string>
+    <string name="settings_client_id_failed">Не удалось обновить Client ID. Проверьте подключение и повторите попытку.</string>
     <string name="settings_keep_android_open_title">Keep Android Open</string>
     <string name="settings_keep_android_open_desc">Google планирует обязать всех Android-разработчиков передавать ей свои личные данные, в том числе для приложений, которые устанавливаются не из Play Store. Разработчик Resona отказывается выполнять это требование, поэтому после вступления правила в силу Resona может перестать устанавливаться на сертифицированные Android-устройства.</string>
     <string name="settings_keep_android_open_summary">Наша позиция по верификации разработчиков Google</string>
@@ -792,7 +805,7 @@
     <string name="search_error_unknown_desc">Попробуйте повторить запрос</string>
     <string name="search_error_hint_check_connection">Проверьте Wi-Fi или мобильный интернет.</string>
     <string name="search_error_hint_pull_to_retry">Потяните список вниз, чтобы повторить.</string>
-    <string name="search_error_hint_client_id">Настройки, пункт «Обновить Client ID».</string>
+    <string name="search_error_hint_client_id">Настройки → Расширенные действия с Client ID → Обновить Client ID.</string>
     <string name="search_error_hint_wait">Обычно проходит за несколько минут.</string>
     <string name="search_error_hint_change_query">Попробуйте короче или другими словами.</string>
     <string name="search_error_hint_search_by_name">Найдите трек по названию через поиск.</string>
@@ -1038,4 +1051,57 @@
     <string name="tv_remote_play">Воспроизвести на телевизоре</string>
     <string name="tv_remote_pause">Приостановить воспроизведение на телевизоре</string>
     <string name="tv_remote_retry">Повторить загрузку потока</string>
+    <string name="profile_overview">Обзор</string>
+    <string name="profile_reposts">Репосты</string>
+    <string name="profile_likes">Лайки</string>
+    <string name="profile_followers">Подписчики</string>
+    <string name="profile_following">Подписки</string>
+    <string name="profile_empty">Здесь пока ничего нет</string>
+    <string name="profile_load_failed">Не удалось загрузить раздел</string>
+    <string name="profile_retry">Повторить</string>
+    <string name="profile_follow">Подписаться в SoundCloud</string>
+    <string name="profile_following_action">Вы подписаны · Отписаться</string>
+    <string name="profile_follow_failed">Не удалось изменить подписку. Повторите попытку.</string>
+    <string name="profile_open">Профиль SoundCloud</string>
+    <string name="offline_audio_export">Сохранить аудиофайлы</string>
+    <string name="offline_audio_export_result">Сохранено: %1$d. Ошибок: %2$d.</string>
+    <string name="offline_audio_export_progress">Сохранение %1$d из %2$d…</string>
+    <string name="offline_audio_export_all">Сохранить все</string>
+    <string name="offline_audio_export_selected">Сохранить выбранные (%1$d)</string>
+    <string name="session_expired_title">Сессия истекла</string>
+    <string name="session_expired_message">Откройте раздел «Аккаунт» и войдите в SoundCloud снова.</string>
+    <string name="recap_listening_days">Дни с музыкой</string>
+    <string name="recap_longest_streak">Самая длинная серия</string>
+    <string name="recap_busiest_day">Самый музыкальный день</string>
+    <string name="recap_minutes_that_day">Минут прослушивания за день — %1$s</string>
+    <plurals name="recap_days_with_music">
+        <item quantity="one">%1$s день с музыкой</item>
+        <item quantity="few">%1$s дня с музыкой</item>
+        <item quantity="many">%1$s дней с музыкой</item>
+        <item quantity="other">%1$s дня с музыкой</item>
+    </plurals>
+    <plurals name="recap_days_in_a_row">
+        <item quantity="one">%1$s день подряд</item>
+        <item quantity="few">%1$s дня подряд</item>
+        <item quantity="many">%1$s дней подряд</item>
+        <item quantity="other">%1$s дня подряд</item>
+    </plurals>
+    <string name="recap_recurring_track">Трек, к которому ты возвращался</string>
+    <string name="recap_comeback">Возвращение года</string>
+    <string name="recap_comeback_dates">%1$s → %2$s</string>
+    <string name="recap_first_and_last">Первый и последний трек года</string>
+    <string name="recap_first_track">Первый</string>
+    <string name="recap_last_track">Последний</string>
+    <plurals name="recap_recurring_months">
+        <item quantity="one">Звучал %1$d месяц</item>
+        <item quantity="few">Звучал %1$d разных месяца</item>
+        <item quantity="many">Звучал %1$d разных месяцев</item>
+        <item quantity="other">Звучал %1$d разных месяца</item>
+    </plurals>
+    <plurals name="recap_comeback_days">
+        <item quantity="one">Ты включил его снова через %1$d день</item>
+        <item quantity="few">Ты включил его снова через %1$d дня</item>
+        <item quantity="many">Ты включил его снова через %1$d дней</item>
+        <item quantity="other">Ты включил его снова через %1$d дня</item>
+    </plurals>
 </resources>

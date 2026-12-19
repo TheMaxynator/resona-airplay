@@ -4,7 +4,8 @@
   var token = document.querySelector('meta[name=resona-display-token]').content;
   var audio = document.getElementById('audio');
   var generation = -1, sequence = 0, current = null, latest = null, loading = false, ready = false;
-  var requestedPosition = 0, wantPlay = false, reporting = false, lastState = 'idle';
+  var requestedPosition = 0, wantPlay = false, reporting = false, pendingReport = null;
+  var playAttempt = 0, playbackError = '';
   var messages = document.getElementById('message'), pairing = document.getElementById('pairing');
   var toolbarTimer, pairRequested = false, errorTimer;
   var layouts = ['cinema', 'gallery', 'ambient', 'night', 'studio'];
@@ -134,24 +135,41 @@
     text('chapter-name', chapter >= 0 ? chapters[chapter].title : '');
     var next = latest && latest.queue[latest.index + 1], remaining = total - elapsed;
     var endTimer = latest && latest.session && latest.session.sleepTimer && latest.session.sleepTimer.mode === 'end-track';
-    var show = appearance && appearance.upNext !== false && next && !endTimer && !audio.paused && remaining > 0 && remaining <= Math.min(20, total * .15) && pairing.hidden;
+    var show = appearance && appearance.upNext !== false && next && !endTimer && !audio.paused && remaining > 0 && remaining <= Math.min(20, total * .15) && pairing.hidden && panel.hidden;
     document.getElementById('up-next').hidden = !show;
     if (show) { text('up-next-title', next.title); text('up-next-artist', next.artist); }
     renderSession();
   }
   async function report(state, error) {
-    if (preview || !current || reporting) return;
-    reporting = true; lastState = state;
-    try { await api('/api/display/report', { generation: generation, trackId: current.id, state: state, position: Number.isFinite(audio.currentTime) ? audio.currentTime : 0, duration: Number.isFinite(audio.duration) ? audio.duration : current.duration, error: error || '' }); }
-    catch (_) {} finally { reporting = false; }
+    if (preview || !current) return;
+    // Keep at most one in-flight request plus the newest observation. Do not
+    // lose a pause, decoder error or end event behind a slow heartbeat.
+    pendingReport = { generation: generation, trackId: current.id, sequence: sequence, state: state,
+      position: !ready ? requestedPosition : Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      duration: Number.isFinite(audio.duration) ? audio.duration : current.duration, error: error || '' };
+    if (reporting) return;
+    reporting = true;
+    try {
+      while (pendingReport) {
+        var data = pendingReport; pendingReport = null;
+        try { await api('/api/display/report', data); } catch (_) { /* next heartbeat retries */ }
+      }
+    } finally { reporting = false; }
   }
   async function play() {
     if (!current) return;
-    wantPlay = true;
-    try { await audio.play(); message(''); }
-    catch (error) { wantPlay = false; var hint = error.name === 'NotAllowedError' ? 'Druk op OK of Afspelen om audio te activeren.' : 'Dit nummer kan niet worden afgespeeld. Stuur een nieuwe streamlink.'; message(hint); report('error', hint); controls(); }
+    var attempt = ++playAttempt;
+    wantPlay = true; playbackError = '';
+    try { await audio.play(); if (attempt === playAttempt) message(''); }
+    catch (error) {
+      if (attempt !== playAttempt || !current || !wantPlay) return;
+      wantPlay = false;
+      playbackError = error.name === 'NotAllowedError' ? 'Druk op OK of Afspelen om audio te activeren.' : 'Dit nummer kan niet worden afgespeeld. Stuur een nieuwe streamlink.';
+      message(playbackError); report('error', playbackError); controls();
+    }
   }
   function load(command) {
+    playAttempt++; playbackError = ''; pendingReport = null;
     audio.pause(); ready = false; loading = true;
     generation = command.generation; current = command.track;
     requestedPosition = command.position || 0; wantPlay = command.autoplay;
@@ -164,9 +182,15 @@
     if (command.generation !== generation) return;
     if (command.type === 'artwork' && current && command.trackId === current.id) { current.artworkUrl = command.artworkUrl; paint(current); return; }
     if (command.type === 'play') play();
-    if (command.type === 'pause') { wantPlay = false; audio.pause(); report('paused'); }
-    if (command.type === 'seek' && current) { requestedPosition = command.position; if (ready) { audio.currentTime = command.position; progress(); report(audio.paused ? 'paused' : 'playing'); } }
-    if (command.type === 'stop') { wantPlay = false; audio.pause(); audio.removeAttribute('src'); audio.load(); current = null; paint(null); progress(); document.getElementById('progress-area').hidden = true; }
+    if (command.type === 'pause') { playAttempt++; wantPlay = false; audio.pause(); if (!audio.ended && ready) report('paused'); }
+    if (command.type === 'seek' && current) {
+      if (ready) { audio.currentTime = command.position; requestedPosition = 0; progress(); report(audio.paused ? 'paused' : 'playing'); }
+      else requestedPosition = command.position;
+    }
+    if (command.type === 'stop') {
+      playAttempt++; playbackError = ''; pendingReport = null; current = null; wantPlay = ready = loading = false;
+      audio.pause(); audio.removeAttribute('src'); audio.load(); message(''); paint(null); progress(); document.getElementById('progress-area').hidden = true;
+    }
   }
   function showPairing(snapshot) {
     pairing.hidden = !(pairRequested || !snapshot.track || snapshot.pairedDevices === 0);
@@ -179,16 +203,20 @@
   }
   async function poll() {
     try {
-      var snapshot = await api('/api/display?after=' + sequence + '&known=' + encodeURIComponent(knownTrack)); latest = snapshot;
+      var knownQueue = latest && latest.queueVersion || '';
+      var snapshot = await api('/api/display?compact=1&after=' + sequence + '&known=' + encodeURIComponent(knownTrack) + '&knownQueue=' + encodeURIComponent(knownQueue));
+      if (!snapshot.queue && knownQueue && snapshot.queueVersion === knownQueue) snapshot.queue = latest.queue;
+      latest = snapshot;
       if (receiverFailures && messages.dataset.network === '1') { message(''); messages.dataset.network = ''; }
       receiverFailures = 0;
       showPairing(snapshot);
       if (snapshot.generation !== generation) {
-        if (snapshot.track) load({ generation: snapshot.generation, track: snapshot.track, position: snapshot.position, autoplay: snapshot.desiredPlaying });
-        else { generation = snapshot.generation; audio.pause(); current = null; paint(null); }
         sequence = snapshot.sequence;
+        if (snapshot.track) load({ generation: snapshot.generation, track: snapshot.track, position: snapshot.position, autoplay: snapshot.desiredPlaying });
+        else { generation = snapshot.generation; execute({ type: 'stop', generation: generation }); }
       } else {
-        snapshot.commands.forEach(function (command) { if (command.sequence > sequence) { execute(command); sequence = command.sequence; } });
+        snapshot.commands.forEach(function (command) { if (command.sequence > sequence) { sequence = command.sequence; execute(command); } });
+        sequence = snapshot.sequence;
         // State is authoritative if the bounded command history was overtaken.
         if (current && snapshot.track && current.id === snapshot.track.id && snapshot.track.artworkUrl !== undefined && current.artworkUrl !== snapshot.track.artworkUrl) {
           current.artworkUrl = snapshot.track.artworkUrl; paint(current);
@@ -201,16 +229,16 @@
     setTimeout(poll, receiverFailures ? Math.min(4000, receiverFailures * 1000) : 550);
   }
   audio.addEventListener('canplay', function () {
-    if (!current) return; ready = true; loading = false;
+    if (!current || ready) return; ready = true; loading = false;
     chapterMarkers();
     if (requestedPosition > 0) { try { audio.currentTime = requestedPosition; } catch (_) {} requestedPosition = 0; }
     report('ready'); if (wantPlay) play();
   });
   audio.addEventListener('playing', function () { loading = false; text('toggle', 'Pauzeren'); report('playing'); });
-  audio.addEventListener('pause', function () { text('toggle', 'Afspelen'); if (current && ready && !loading && !audio.ended) report('paused'); });
+  audio.addEventListener('pause', function () { text('toggle', 'Afspelen'); if (current && ready && !loading && !audio.ended && !playbackError && audio.paused) report('paused'); });
   audio.addEventListener('waiting', function () { if (current) report('buffering'); });
   audio.addEventListener('ended', function () { if (current && audio.ended) { wantPlay = false; report('ended'); } });
-  audio.addEventListener('error', function () { if (current && audio.error) { loading = false; wantPlay = false; message('De stream is niet beschikbaar of dit audioformaat wordt niet ondersteund. Stuur het nummer opnieuw.'); report('error', 'Stream niet beschikbaar of audioformaat niet ondersteund.'); } });
+  audio.addEventListener('error', function () { if (current && audio.error) { loading = false; wantPlay = false; playbackError = 'Stream niet beschikbaar of audioformaat niet ondersteund.'; message('De stream is niet beschikbaar of dit audioformaat wordt niet ondersteund. Stuur het nummer opnieuw.'); report('error', playbackError); } });
   audio.addEventListener('timeupdate', progress);
   audio.addEventListener('playing', function () { document.body.classList.add('is-playing'); });
   ['pause', 'waiting', 'ended', 'error'].forEach(function (event) { audio.addEventListener(event, function () { document.body.classList.remove('is-playing'); }); });
@@ -265,7 +293,12 @@
     if (appearance) waveform.configure(current, appearance.progress && appearance.waveform);
     if (document.hidden && current) { wantPlay = false; audio.pause(); command({ type: 'pause' }); report('paused'); }
   });
-  setInterval(function () { if (preview) return; if (current && ready) report(audio.ended ? 'ended' : audio.paused ? 'paused' : 'playing'); progress(); }, 1000);
+  setInterval(function () {
+    if (preview) return;
+    if (current && playbackError) report('error', playbackError);
+    else if (current && ready) report(audio.ended ? 'ended' : audio.paused ? 'paused' : audio.readyState < 3 ? 'buffering' : 'playing');
+    progress();
+  }, 1000);
   setInterval(function () { var shift = Math.round(Math.random() * 10) - 5; document.getElementById('composition').style.transform = 'translate(' + shift + 'px,' + (-shift) + 'px)'; }, 60000);
   paint(null);
   if (preview) { generation = 0; current = { id: 'preview', title: 'Night Bloom', artist: 'Resona · ontwerpvoorbeeld', artworkUrl: 'demo-cover.svg', duration: 248 }; paint(current); pairing.hidden = true; preferences({ layout: 'cinema', dim: .48, progress: true }); text('elapsed', '1:31'); text('duration', '4:08'); document.getElementById('progress-fill').style.transform = 'scaleX(.367)'; controls(); }

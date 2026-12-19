@@ -176,7 +176,7 @@ test('an app update replaces only its own helper on the requested port', { timeo
   const original = await start(target), unrelated = await start(other);
   const exited = new Promise(resolve => original.once('exit', resolve));
   await start(target, true); await exited;
-  assert.equal((await (await fetch('http://127.0.0.1:' + target + '/health')).json()).version, '0.3.0');
+  assert.equal((await (await fetch('http://127.0.0.1:' + target + '/health')).json()).version, '0.3.1');
   assert.equal((await fetch('http://127.0.0.1:' + other + '/health')).status, 200);
   assert.equal(unrelated.exitCode, null); assert.equal(unrelated.signalCode, null);
 });
@@ -439,4 +439,95 @@ test('history checkpoints are throttled during playback, forced on pause and bou
   await f.request('/api/command', { type: 'seek', position: 30 }, token);
   assert.equal((await f.request('/api/command', Object.assign({ type: 'bookmark-add' }, guard), token)).status, 400);
   assert.equal(f.receiver.snapshot().session.bookmarks.length, 20);
+});
+
+test('unchanged 100-track queues are skipped, then resent after edits and a receiver restart', async t => {
+  const f = await fixture(t), token = await f.pair();
+  const full = Array.from({ length: 100 }, (_, i) => ({
+    ...tracks[0], id: 'song-' + i, title: 'Festival set ' + i,
+    artworkUrl: 'https://i1.sndcdn.com/artworks-' + i + '-t500x500.jpg',
+    waveformUrl: 'https://wave.sndcdn.com/' + i + '.json', sourceId: String(10000 + i)
+  }));
+  f.receiver.command({ type: 'load', tracks: full });
+  const first = (await f.request('/api/state?compact=1', undefined, token)).data;
+  const known = encodeURIComponent(first.queueVersion);
+  assert.equal(first.queue.length, 100);
+  const poll = '/api/state?compact=1&knownQueue=' + known;
+  const delta = (await f.request(poll, undefined, token)).data;
+  assert.equal(delta.queue, undefined); assert.equal(delta.track.id, first.track.id);
+  assert.ok(JSON.stringify(delta).length < JSON.stringify(first).length / 10);
+  const tv = (await f.request('/api/display?compact=1&knownQueue=' + known, undefined, f.receiver.getDisplayToken())).data;
+  assert.equal(tv.queue, undefined);
+  f.receiver.command({ type: 'queue-remove', trackId: 'song-50', queueRevision: first.queueRevision });
+  const changed = (await f.request(poll, undefined, token)).data;
+  assert.equal(changed.queue.length, 99); assert.notEqual(changed.queueVersion, first.queueVersion);
+  const next = await fixture(t), otherToken = await next.pair();
+  next.receiver.command({ type: 'load', tracks });
+  const restarted = (await next.request(poll, undefined, otherToken)).data;
+  assert.equal(restarted.queueRevision, first.queueRevision);
+  assert.notEqual(restarted.queueVersion, first.queueVersion);
+  assert.equal(restarted.queue.length, 2);
+});
+
+test('old transport and timer commands cannot act on a different playback or duplicate slot', async t => {
+  const f = await fixture(t), token = await f.pair();
+  const before = f.receiver.command({ type: 'load', tracks });
+  f.receiver.command({ type: 'next' });
+  const state = f.receiver.snapshot();
+  for (const type of ['seek', 'pause', 'play', 'retry', 'stop', 'next', 'previous', 'sleep']) {
+    const body = { type, position: 17, mode: 'end-track', generation: before.generation, trackId: 'first' };
+    assert.equal((await f.request('/api/command', body, token)).status, 409);
+    assert.deepEqual(f.receiver.snapshot(), state);
+  }
+  const bad = { type: 'pause', generation: state.generation, trackId: 'first' };
+  assert.equal((await f.request('/api/command', bad, token)).status, 409);
+  assert.equal((await f.request('/api/command', { ...bad, trackId: 'second' }, token)).status, 200);
+  assert.equal(f.receiver.snapshot().desiredPlaying, false);
+});
+
+test('late display reports cannot rewind a seek or advance after a pause', async t => {
+  const f = await fixture(t), display = f.receiver.getDisplayToken();
+  const loaded = f.receiver.command({ type: 'load', tracks });
+  const report = (state, position, sequence) => f.request('/api/display/report', {
+    generation: loaded.generation, trackId: 'first', state, position, duration: 60, sequence
+  }, display);
+  const seek = f.receiver.command({ type: 'seek', position: 31 });
+  assert.equal((await report('playing', 3, loaded.sequence)).data.ignored, true);
+  assert.ok(f.receiver.snapshot().appliedSequence < seek.sequence);
+  assert.equal(f.receiver.snapshot().position, 31);
+  f.receiver.command({ type: 'preferences', preferences: { layout: 'night' } });
+  assert.equal((await report('playing', 32, seek.sequence)).data.accepted, true);
+  assert.equal(f.receiver.snapshot().appliedSequence, seek.sequence);
+  const paused = f.receiver.command({ type: 'pause' });
+  assert.equal((await report('ended', 60, seek.sequence)).data.ignored, true);
+  assert.ok(f.receiver.snapshot().appliedSequence < paused.sequence);
+  await report('ended', 60, paused.sequence);
+  assert.equal(f.receiver.snapshot().index, 0); assert.equal(f.receiver.snapshot().desiredPlaying, false);
+});
+
+test('compact playback survives over 40 queued events without replaying every seek or reloading', async t => {
+  const f = await fixture(t), display = f.receiver.getDisplayToken();
+  const loaded = f.receiver.command({ type: 'load', tracks, position: 999 });
+  assert.equal(f.receiver.snapshot().position, 60);
+  f.receiver.command({ type: 'pause' });
+  for (let i = 0; i < 50; i++) f.receiver.command({ type: 'seek', position: i });
+  const latest = (await f.request('/api/display?compact=1&after=' + loaded.sequence, undefined, display)).data;
+  assert.deepEqual(latest.commands.map(item => item.type), ['pause', 'seek']);
+  assert.equal(latest.commands[1].position, 49);
+  assert.equal(latest.generation, loaded.generation);
+  assert.equal((await f.request('/api/display?compact=1&after=' + latest.sequence, undefined, display)).data.commands.length, 0);
+});
+
+test('repeated end heartbeats do not prolong sleep or enqueue endless pauses', async t => {
+  const f = await fixture(t);
+  const loaded = f.receiver.command({ type: 'load', tracks });
+  f.receiver.command({ type: 'sleep', mode: 'end-track' });
+  const end = { generation: loaded.generation, trackId: 'first', state: 'ended', position: 60, duration: 60 };
+  const report = () => f.request('/api/display/report', end, f.receiver.getDisplayToken());
+  await report();
+  const original = f.receiver.snapshot();
+  assert.equal((await report()).data.ignored, true);
+  assert.deepEqual(f.receiver.snapshot(), original);
+  f.receiver.command({ type: 'play' }); await report();
+  assert.equal(f.receiver.snapshot().index, 1);
 });

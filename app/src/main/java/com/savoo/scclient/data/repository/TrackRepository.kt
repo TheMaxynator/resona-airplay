@@ -8,6 +8,7 @@ import com.savoo.scclient.data.model.TrackComment
 import com.savoo.scclient.data.model.User
 import com.savoo.scclient.data.remote.SoundCloudApi
 import com.savoo.scclient.data.remote.BridgeResponse
+import com.savoo.scclient.data.remote.DataDomeChallenge
 import com.savoo.scclient.data.remote.WebViewApiBridge
 import com.savoo.scclient.debug.DebugLog
 import javax.inject.Inject
@@ -15,6 +16,9 @@ import javax.inject.Singleton
 import retrofit2.HttpException
 
 data class SearchPage<T>(val items: List<T>, val nextHref: String?)
+
+internal class CommentPostException(val status: Int, val verificationRequired: Boolean) :
+    IllegalStateException("Comment submission failed: status=$status")
 
 private fun <T> SearchResponse<T>.toPage(): SearchPage<T> =
     SearchPage(collection, nextHref?.takeIf { it.isNotBlank() })
@@ -27,15 +31,19 @@ class TrackRepository @Inject constructor(
 ) {
     private val TAG = "TrackRepository"
     private var cachedUserId: Long? = null
+    private var cachedUserToken: String? = null
 
     fun resetCurrentUser() {
         cachedUserId = null
+        cachedUserToken = null
     }
 
     suspend fun currentUserId(): Long? {
-        cachedUserId?.let { return it }
+        val token = tokenStore.accessToken ?: return null
+        if (cachedUserToken == token) cachedUserId?.let { return it }
         val id = runCatching { api.getMe().id }.getOrNull()
         cachedUserId = id
+        cachedUserToken = token
         return id
     }
 
@@ -44,6 +52,41 @@ class TrackRepository @Inject constructor(
 
     suspend fun searchUsers(query: String, limit: Int = SEARCH_PAGE_SIZE): SearchPage<User> =
         api.searchUsers(query = query, limit = limit).toPage()
+
+    suspend fun isFollowing(userId: Long, targetId: Long): Boolean {
+        var next: String? = null
+        val visited = HashSet<String>()
+        do {
+            val raw = (next?.let { api.getNextFollowingIds(it) } ?: api.getFollowingIds(userId)).use { it.string() }
+            val payload = org.json.JSONTokener(raw).nextValue()
+            val ids = when (payload) {
+                is org.json.JSONArray -> payload
+                is org.json.JSONObject -> payload.getJSONArray("collection")
+                else -> error("Unexpected following IDs response")
+            }
+            if ((0 until ids.length()).any { ids.optLong(it, -1L) == targetId }) return true
+            next = (payload as? org.json.JSONObject)?.optString("next_href")?.takeIf { it.isNotBlank() && it != "null" }
+            if (next != null && !visited.add(next)) error("Repeated following IDs page")
+        } while (next != null)
+        return false
+    }
+
+    suspend fun setFollowing(userId: Long, targetId: Long, following: Boolean) {
+        require(targetId > 0 && userId != targetId)
+        val urn = "soundcloud:users:$targetId"
+        val response = if (following) api.followUser(urn) else api.unfollowUser(urn)
+        response.errorBody()?.close()
+        if (response.isSuccessful) return
+        if (!following && response.code() == 404 && !isFollowing(userId, targetId)) return
+        DebugLog.log("TrackRepository", "Follow update for $targetId failed: HTTP ${response.code()}")
+        error("Follow update failed: HTTP ${response.code()}")
+    }
+
+    suspend fun getProfileFeed(userId: Long, likes: Boolean, next: String? = null): SearchPage<com.savoo.scclient.data.model.ProfileFeedItem> =
+        (if (next != null) api.getNextProfileFeed(next) else if (likes) api.getProfileLikes(userId) else api.getUserReposts(userId)).toPage()
+
+    suspend fun getProfilePeople(userId: Long, following: Boolean, next: String? = null): SearchPage<User> =
+        (if (next != null) api.getNextUsersPage(next) else if (following) api.getFollowings(userId) else api.getFollowers(userId)).toPage()
 
     suspend fun getMe(): User = api.getMe()
 
@@ -135,14 +178,20 @@ class TrackRepository @Inject constructor(
     suspend fun getPlaylist(id: Long): Playlist = api.getPlaylist(id)
 
     suspend fun postComment(trackId: Long, body: String, timestampMs: Long): TrackComment? {
-        val code = webBridge.postComment(trackId, body, timestampMs)
-        DebugLog.log(TAG, "postComment($trackId) -> $code")
-        if (code !in 200..299) error("postComment failed: HTTP $code")
+        val response = webBridge.postComment(trackId, body, timestampMs)
+        DebugLog.log(TAG, "postComment($trackId) -> ${response.code}")
+        if (!response.isSuccess) {
+            throw CommentPostException(
+                status = response.code,
+                verificationRequired = DataDomeChallenge.challengeUrl(response.code, response.body) != null,
+            )
+        }
         return runCatching {
-            val payload = webBridge.lastResponsePayload ?: return null
+            val payload = org.json.JSONObject(response.body ?: return null)
+            val id = payload.optLong("id").takeIf { it > 0 } ?: return null
             val author = payload.optJSONObject("user")
             TrackComment(
-                id = payload.optLong("id"),
+                id = id,
                 body = payload.optString("body"),
                 timestampMs = payload.optLong("timestamp"),
                 createdAt = payload.optString("created_at"),
@@ -188,7 +237,7 @@ class TrackRepository @Inject constructor(
         var lastNotFound: HttpException? = null
         for (candidate in candidates) {
             try {
-                val url = api.resolveStreamUrl(candidate.url).url
+                val url = api.resolveStreamUrl(candidate.url, track.trackAuthorization).url
                 return PlayableStream(url, isHls = candidate.format.protocol == "hls")
             } catch (e: HttpException) {
                 if (e.code() != 404) throw e
@@ -204,8 +253,9 @@ class TrackRepository @Inject constructor(
     suspend fun resolveDownloadStream(track: Track): DownloadStream? {
         fun rank(t: com.savoo.scclient.data.model.Transcoding): Int = when {
             t.format.protocol == "progressive" -> 0
-            t.format.protocol == "hls" && "mpeg" in t.format.mimeType -> 1
+            t.format.protocol == "hls" && t.format.mimeType.substringBefore(';') == "audio/mpeg" -> 1
             t.format.protocol == "hls" && ("mp4" in t.format.mimeType || "aac" in t.format.mimeType) -> 2
+            t.format.protocol == "hls" && "mpegurl" in t.format.mimeType -> 3
             else -> -1
         }
         val candidates = (track.media?.transcodings ?: return null)
@@ -214,7 +264,7 @@ class TrackRepository @Inject constructor(
         var lastNotFound: HttpException? = null
         for (candidate in candidates) {
             try {
-                val url = api.resolveStreamUrl(candidate.url).url
+                val url = api.resolveStreamUrl(candidate.url, track.trackAuthorization).url
                 return DownloadStream(
                     url = url,
                     isHls = candidate.format.protocol == "hls",
